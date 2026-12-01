@@ -821,6 +821,7 @@ def main():
                 q, k, v,
             ).transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
 
+        sparse_prefixes = {3, 6}
         def eligible(q, k, v, heads, mask, prec, skip, skip_out, kw, settings_, state, blocks):
             options = kw.get('transformer_options') or {}
             if options.get('block_type') != 'single' or 'img_slice' not in options:
@@ -828,6 +829,8 @@ def main():
             if state.evaluations <= settings_.dense_evaluations:
                 return 'dense_evaluation_warmup', None
             assert options['img_slice'][1] == q.shape[2]
+            if options['img_slice'][0] not in sparse_prefixes:
+                return 'sequence_below_threshold', None
             return None, options['img_slice'][0]
 
         from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
@@ -836,8 +839,9 @@ def main():
             status = self.sol_status()
             if status is None:
                 return 'native'
-            return ('dense' if status['actual_evaluations'] + 1 <=
-                    status['settings'].dense_evaluations else 'sol')
+            if status['actual_evaluations'] + 1 <= status['settings'].dense_evaluations:
+                return 'dense'
+            return 'sol' if sparse_prefixes == {3, 6} else 'mixed'
         sol._can_sparse, sol.sol_attention = eligible, exact_cpu
         QualifiedPatches.phase = cpu_oracle_phase
         try:
@@ -852,6 +856,15 @@ def main():
             prefixes.clear()
             selected, owner = with_nag(node.apply(with_sol, preset='turbo', warmup=1, tail=1)[0])
             _, reports = sample(selected, noise, positive, negative, 1., 'euler', steps=10)
+            sol_prefixes = sorted(set(prefixes))
+            # Only the negative context crosses Sol's threshold: a "mixed" route
+            # is predicted and realized consistently, so forecasting continues.
+            sparse_prefixes.clear(); sparse_prefixes.add(6)
+            mixed_selected, mixed_owner = with_nag(node.apply(with_sol, preset='turbo', warmup=1, tail=1)[0])
+            _, mixed_reports = sample(mixed_selected, noise, positive, negative, 1., 'euler', steps=10)
+            sparse_prefixes.clear(); sparse_prefixes.update({3, 6})
+            pece_selected, pece_owner = with_nag(node.apply(with_sol, preset='turbo', warmup=1, tail=1)[0])
+            _, pece_reports = sample(pece_selected, noise, positive, negative, 1., 'sa_solver_pece', steps=10)
         finally:
             QualifiedPatches.phase = original_phase
             sol._can_sparse, sol.sol_attention = original_gate, original_attention
@@ -863,8 +876,20 @@ def main():
         owner.verify()
         image = (5 // 2 + 1) * (7 // 2 + 1)
         # Both NAG contexts reach Sol with their own [text | image] prefix.
-        assert sorted(set(prefixes)) == [(3, 3 + image), (6, 6 + image)], sorted(set(prefixes))
+        assert sol_prefixes == [(3, 3 + image), (6, 6 + image)], sol_prefixes
         records.append({'nag_sol_spectrum': True, **report})
+        mixed = mixed_reports[0]
+        assert mixed['fallback'] is None and mixed['forecast'] > 0, mixed
+        assert mixed['nag']['nag_actual'] == mixed['nag']['nag_actual_expected'] == mixed['actual'], mixed
+        assert 'numerical attention route differed from the previous anchor' not in mixed['actual_reasons'], mixed
+        mixed_owner.verify()
+        records.append({'nag_sol_spectrum_mixed_route': True, **mixed})
+        pece = pece_reports[0]
+        assert pece['fallback'] is None, pece
+        assert pece['nag']['nag_actual'] == pece['nag']['nag_actual_expected'] == pece['actual'], pece
+        assert pece['pece_corrector_evaluations'] > 0, pece
+        pece_owner.verify()
+        records.append({'nag_sol_spectrum_sa_pece': True, **pece})
 
     print(json.dumps({'full_native_cases':len(records),'records':records},sort_keys=True))
 

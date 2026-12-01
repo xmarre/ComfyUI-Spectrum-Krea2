@@ -50,11 +50,14 @@ def _nag_module(name="custom_nodes.slrd.krea2_nag", api=1):
     class Krea2NAG:
         api = 1
 
-        def __init__(self, settings, inner=None, stage="planner"):
+        def __init__(self, settings, inner=None, stage="planner", negative_tokens=4):
             self.settings = settings
             self.inner = inner
             self.stage = stage
             self.post_input = _PostInput(self)
+            self.negative = torch.zeros(1, negative_tokens, 32)
+            self.negative_tokens = negative_tokens
+            self.stats = SimpleNamespace(active_forwards=0)
 
         def regime(self, options):
             if self.settings.full:
@@ -181,17 +184,26 @@ def _session(model, x, config):
     return binding, session
 
 
-def _call(model, binding, x, t, context, nag_on):
+def _call(model, binding, x, t, context, nag_on, run_nag=True):
+    """A model call; the installed NAG input patch runs when NAG is guided."""
     from comfy.patcher_extension import WrapperExecutor
     from comfyui_spectrum_krea2.adapter import diffusion
     options = {'uuids': [uuid.UUID(int=1)], 'cond_or_uncond': [0], 'nag_on': nag_on}
-    executor = WrapperExecutor.new_class_executor(model._forward, model, [partial(diffusion, binding)])
+    session = CURRENT.get()
+    owner = session.patch_policy.nag.owner if session is not None else None
+
+    def forward(*args, **kwargs):
+        if run_nag and owner is not None and owner.regime(args[5]) is not False:
+            owner.stats.active_forwards += 1
+        return model._forward(*args, **kwargs)
+
+    executor = WrapperExecutor.new_class_executor(forward, model, [partial(diffusion, binding)])
     return executor.execute(x, t, context, ref_latents=None, transformer_options=options)
 
 
 def _policy(nag, model, full=False):
     owner = nag.Krea2NAG(nag.NAGSettings(full=full), inner=model)
-    return QualifiedPatches(nag=NAGPolicy(owner, owner.settings, owner.post_input, model))
+    return QualifiedPatches(nag=NAGPolicy(owner, owner.settings, owner.post_input, model, owner.negative))
 
 
 @pytest.mark.parametrize('flags, transition', [
@@ -235,7 +247,8 @@ def test_nag_window_transition_starts_fresh_history(native, nag, monkeypatch, fl
         assert report['regime_resets'] == 1 and session.anchor_regime_start == transition
         assert session.reasons['NAG sigma-window transition'] == 1
     assert report['qualified'] and report['status'] == 'active'
-    assert report['nag_actual'] == sum(1 for step, flag in enumerate(flags) if flag and not served[step])
+    guided_actuals = sum(1 for step, flag in enumerate(flags) if flag and not served[step])
+    assert report['nag_actual'] == report['nag_actual_expected'] == guided_actuals
     assert not model.last._forward_pre_hooks
 
 
@@ -284,3 +297,47 @@ def test_nag_bound_to_another_model_runs_native(native, nag, monkeypatch):
         CURRENT.reset(token)
     assert session.reasons['NAG is bound to another Krea 2 model'] == 1
     assert not session.streams
+
+
+def test_unwitnessed_guided_evaluation_disables_forecasting(native, nag, monkeypatch):
+    import comfyui_spectrum_krea2.adapter as adapter
+    model = tiny_model(native[0])
+    x, t, context = _inputs(model)
+    binding, session = _session(model, x, Config(preset='turbo', warmup=2, tail=1, bootstrap=False))
+    monkeypatch.setattr(adapter, 'matches', lambda policy, options: True)
+    session.patch_policy = _policy(nag, model, full=True)
+    token = CURRENT.set(session)
+    try:
+        with torch.no_grad():
+            _call(model, binding, x, t, context, True)
+            assert session.disabled_reason is None
+            session.active_step = 1
+            # A wrapper bypassed the NAG input patch of a guided evaluation.
+            _call(model, binding, x, t, context, True, run_nag=False)
+    finally:
+        CURRENT.reset(token)
+    assert session.disabled_reason == "NAG execution was not witnessed as configured"
+    report = session.nag_report()
+    assert report['nag_actual'] == 1 and report['nag_actual_expected'] == 2
+    assert not session.streams
+
+
+def test_guided_sa_pece_skip_is_counted_separately_from_feature_forecasts(native, nag, monkeypatch):
+    import comfyui_spectrum_krea2.adapter as adapter
+    model = tiny_model(native[0])
+    x, t, context = _inputs(model)
+    binding, session = _session(model, x, Config(preset='turbo', warmup=2, tail=1, bootstrap=False))
+    monkeypatch.setattr(adapter, 'matches', lambda policy, options: True)
+    session.patch_policy = _policy(nag, model, full=True)
+    token = CURRENT.set(session)
+    try:
+        with torch.no_grad():
+            _call(model, binding, x, t, context, True)
+            session.active_step, session.solver_skip, session.served_forecast = 1, True, False
+            _call(model, binding, x, t, context, True)
+    finally:
+        session.solver_skip = False
+        CURRENT.reset(token)
+    report = session.nag_report()
+    assert session.counts['pece_solver_skip'] == 1
+    assert report['nag_pece_solver_skip'] == 1 and report['nag_forecast'] == 0

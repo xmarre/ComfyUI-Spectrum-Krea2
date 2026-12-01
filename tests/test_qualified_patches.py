@@ -377,3 +377,44 @@ def test_replaced_full_window_diffaid_config_fails_matches(providers, residual):
     owner = policy.diffaid_wrapper if residual else policy.diffaid_patch
     owner.config = SimpleNamespace(sigma_start=0.0, sigma_end=0.5, sigma_ramp=0.0)
     assert not matches(policy, trans)
+
+
+
+def _nag_sol_policy(providers, negative_tokens):
+    from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches, NAGPolicy
+    owner = SimpleNamespace(negative_tokens=negative_tokens)
+    return QualifiedPatches(sol_override=providers.override,
+                            nag=NAGPolicy(owner, None, None, None, None))
+
+
+@pytest.mark.parametrize("positive_text, negative_text, expected", [
+    (16, 256, "mixed"),     # 4016 dense, 4256 sparse
+    (256, 16, "mixed"),
+    (100, 200, "sol"),      # both contexts reach 4096 tokens
+    (16, 32, "dense"),
+])
+def test_nag_route_prediction_covers_both_attention_contexts(providers, positive_text, negative_text, expected):
+    providers.counters["actual_evaluations"] = 3
+    policy = _nag_sol_policy(providers, negative_text)
+    x = SimpleNamespace(device=SimpleNamespace(type="cuda"), shape=(1, 16, 100, 160))
+    model = SimpleNamespace(dtype=torch.bfloat16, patch=2)
+    context = torch.zeros(1, positive_text, 8)
+    assert (100 // 2) * (160 // 2) == 4000
+    assert policy.phase(x, context, None, model) == expected
+    from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
+    single = QualifiedPatches(sol_override=providers.override)
+    assert single.phase(x, context, None, model) == ("sol" if positive_text + 4000 >= 4096 else "dense")
+
+
+@pytest.mark.parametrize("delta, nag, expected", [
+    (0, True, "dense"), (24, True, "sol"), (12, True, "mixed"), (7, True, "partial"),
+    (0, False, "dense"), (5, False, "sol"),
+])
+def test_realized_route_counts_sparse_calls_per_nag_context(providers, delta, nag, expected):
+    from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
+    policy = _nag_sol_policy(providers, 8) if nag else QualifiedPatches(sol_override=providers.override)
+    settings = SimpleNamespace(dense_layers=2)
+    model = SimpleNamespace(blocks=[None] * 14)  # 12 eligible blocks
+    before = {"sparse_calls": 10, "settings": settings}
+    after = {"sparse_calls": 10 + delta, "settings": settings}
+    assert policy.realized_route(before, after, model) == expected

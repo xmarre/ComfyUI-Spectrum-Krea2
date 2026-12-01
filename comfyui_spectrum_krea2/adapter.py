@@ -7,7 +7,7 @@ import torch
 from .compat import native_model, verified
 from .forecast import ForecastUnavailable, ForecastNonfinite
 from .runtime import CURRENT, UNOBSERVED
-from .qualified_patches import matches, DiffAidGainUnavailable
+from .qualified_patches import matches, realized_route, DiffAidGainUnavailable
 
 MODE_EXPLORER_DEFERRED_PROBES = True
 
@@ -184,13 +184,21 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
             mode = getattr(session.patch_policy, "mode_explorer", None)
             if mode is not None and mode.prepare_native is not None and matches(session.patch_policy, options):
                 mode.prepare_native(options)
+        nag = (getattr(session.patch_policy, "nag", None)
+               if session is not None and session.binding is binding else None)
+        witnessed = nag.owner.stats.active_forwards if nag is not None else 0
         result = executor(x, timesteps, context, attention_mask, ref_latents, options, **kwargs)
         if session is not None and session.binding is binding:
             session.counts["actual"] += 1
-            nag = getattr(session.patch_policy, "nag", None)
             if nag is not None:
-                # Report-only: the evaluation already ran under this regime.
-                session.counts["nag_actual"] += int(nag.regime(options) is not False)
+                expected = nag.regime(options) is not False
+                ran = nag.owner.stats.active_forwards - witnessed
+                session.counts["nag_actual_expected"] += int(expected)
+                session.counts["nag_actual"] += ran
+                if ran != int(expected):
+                    # A guided evaluation whose NAG input patch did not run (or
+                    # an unexpected one) must never anchor guided forecasts.
+                    session.disable("NAG execution was not witnessed as configured")
             session.note_decision("actual", options)
         return result
     if session is None or session.binding is not binding:
@@ -257,6 +265,11 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
             # will replace this placeholder with exact-correction-anchor output.
             session.counts["forecast"] += 1
             session.counts["pece_solver_skip"] += 1
+            nag = getattr(session.patch_policy, "nag", None)
+            if nag is not None and nag.regime(options) is not False:
+                # A solver-owned skip of a guided predicted phase, not a
+                # feature forecast: reported separately from nag_forecast.
+                session.counts["nag_pece_solver_skip"] += 1
             session.note_decision("pece_skip", options)
             session.served_forecast = True
             return torch.zeros_like(x)
@@ -276,7 +289,7 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
             session.disable("Sol-Krea2 native execution was not witnessed")
             return output
         else:
-            realized = "sol" if after_sol["sparse_calls"] > before_sol["sparse_calls"] else "dense"
+            realized = realized_route(session.patch_policy, before_sol, after_sol, executor.class_obj)
         if session.attention_route is not None and realized != session.attention_route:
             session.anchor_regime_start = max(session.anchor_regime_start, session.correction_step)
             session.reason("numerical attention backend transition")
@@ -395,7 +408,7 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
             session.disable("Sol-Krea2 native execution was not witnessed")
             stream.history.clear()
             return output
-        realized = "sol" if after_sol["sparse_calls"] > before_sol["sparse_calls"] else "dense"
+        realized = realized_route(policy, before_sol, after_sol, inner)
     else:
         realized = "native"
     # The preflight already invalidated history when it predicted a route

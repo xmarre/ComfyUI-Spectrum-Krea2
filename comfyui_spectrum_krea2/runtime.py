@@ -155,7 +155,9 @@ class Session:
         return {"qualified": nag is not None, "status": status,
                 "configuration": nag.describe() if nag is not None else None,
                 "nag_actual": self.counts["nag_actual"],
+                "nag_actual_expected": self.counts["nag_actual_expected"],
                 "nag_forecast": self.counts["nag_forecast"],
+                "nag_pece_solver_skip": self.counts["nag_pece_solver_skip"],
                 "regime_resets": self.counts["nag_regime_reset"]}
 
     @property

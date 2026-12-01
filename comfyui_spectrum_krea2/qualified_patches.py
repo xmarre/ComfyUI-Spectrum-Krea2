@@ -195,6 +195,8 @@ class NAGPolicy:
     settings: object
     post_input: object
     inner: object
+    # The private negative-conditioning snapshot of this installation.
+    negative: object = None
 
     def regime(self, options):
         """NAG on/off for the NEXT evaluation; None while it cannot change."""
@@ -223,9 +225,12 @@ def _nag_contract(trans, patches):
             or post_input.owner is not owner
             or not isinstance(post, list) or len(post) != 1 or post[0] is not post_input
             or getattr(owner, "stage", None) not in ("planner", "highres")
+            or not torch.is_tensor(getattr(owner, "negative", None))
+            or type(getattr(owner, "negative_tokens", None)) is not int
+            or type(getattr(getattr(owner, "stats", None), "active_forwards", None)) is not int
             or settings.identity):
         return None, "unverified Krea 2 NAG patch ownership"
-    return NAGPolicy(owner, settings, post_input, getattr(owner, "inner", None)), None
+    return NAGPolicy(owner, settings, post_input, getattr(owner, "inner", None), owner.negative), None
 
 
 @dataclass(frozen=True)
@@ -280,12 +285,42 @@ class QualifiedPatches:
                 return "dense"
         elif dtype is not torch.bfloat16:
             return "dense"
-        tokens = context.shape[1]
-        tokens += ((x.shape[-2] + model.patch - 1) // model.patch) * (
+        image = ((x.shape[-2] + model.patch - 1) // model.patch) * (
             (x.shape[-1] + model.patch - 1) // model.patch)
-        if tokens < settings.min_tokens:
-            return "dense"
+        sparse = [context.shape[1] + image >= settings.min_tokens]
+        if self.nag is not None:
+            # NAG evaluates [negative text | image] as a second Sol attention
+            # context; Sol applies its token threshold to each context.
+            sparse.append(self.nag.owner.negative_tokens + image >= settings.min_tokens)
+        if all(sparse):
+            return "sol"
+        return "mixed" if any(sparse) else "dense"
+
+    def realized_route(self, before, after, model):
+        return realized_route(self, before, after, model)
+
+
+def realized_route(policy, before, after, model):
+    """Route a witnessed Sol evaluation actually took (``before``/``after`` statuses).
+
+    Without NAG any sparse call means "sol", as before. With NAG each
+    eligible block makes one call per context, so the sparse-call count
+    distinguishes both contexts sparse ("sol"), exactly one context sparse
+    ("mixed") and none ("dense"). Any other count (for example a kernel
+    fallback within the evaluation) is "partial", which matches no predicted
+    route and therefore never shares forecast history.
+    """
+    delta = after["sparse_calls"] - before["sparse_calls"]
+    if getattr(policy, "nag", None) is None:
+        return "sol" if delta > 0 else "dense"
+    eligible = max(0, len(model.blocks) - int(before["settings"].dense_layers))
+    if delta == 0:
+        return "dense"
+    if delta == 2 * eligible:
         return "sol"
+    if delta == eligible:
+        return "mixed"
+    return "partial"
 
 
 def _topology(model_options):
@@ -508,7 +543,8 @@ def matches(policy, trans):
     if policy.nag is not None:
         expected["post_input"] = [policy.nag.post_input]
         if (trans.get(NAG_KEY) is not policy.nag.owner
-                or getattr(policy.nag.owner, "settings", None) is not policy.nag.settings):
+                or getattr(policy.nag.owner, "settings", None) is not policy.nag.settings
+                or getattr(policy.nag.owner, "negative", None) is not policy.nag.negative):
             return False
     elif trans.get(NAG_KEY) is not None:
         return False
