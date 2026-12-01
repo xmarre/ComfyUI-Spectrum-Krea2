@@ -57,7 +57,8 @@ def _nag_module(name="custom_nodes.slrd.krea2_nag", api=1):
             self.post_input = _PostInput(self)
             self.negative = torch.zeros(1, negative_tokens, 32)
             self.negative_tokens = negative_tokens
-            self.stats = SimpleNamespace(active_forwards=0)
+            self.stats = SimpleNamespace(active_forwards=0, sol_positive_sparse=0,
+                                         sol_negative_sparse=0, sol_unwitnessed=0)
 
         def regime(self, options):
             if self.settings.full:
@@ -341,3 +342,138 @@ def test_guided_sa_pece_skip_is_counted_separately_from_feature_forecasts(native
     report = session.nag_report()
     assert session.counts['pece_solver_skip'] == 1
     assert report['nag_pece_solver_skip'] == 1 and report['nag_forecast'] == 0
+
+
+# --- production Sol route predictor with NAG regimes on the native adapter ---
+
+def _simulated_sol(monkeypatch, min_tokens):
+    """Sol's runtime status API with counters a simulated execution advances."""
+    pkg, mod = ModuleType("sol_h3"), ModuleType("sol_h3.krea2")
+    settings = SimpleNamespace(tau=1.0, min_tokens=min_tokens, dense_evaluations=0, dense_layers=0)
+    counters = {"actual_evaluations": 0, "sparse_calls": 0, "kernel_unavailable": False}
+    override = lambda *a, **k: None
+    override._sol_krea2_owner = object()
+    override._sol_krea2_preprocess = False
+    mod.spectrum_runtime_status = lambda o: ({"api": 1, "settings": settings, **counters}
+                                             if o is override else None)
+    pkg.krea2 = mod
+    monkeypatch.setitem(sys.modules, "sol_h3", pkg)
+    monkeypatch.setitem(sys.modules, "sol_h3.krea2", mod)
+    return override, settings, counters
+
+
+def _sol_call(model, binding, x, t, context, nag_on, counters, settings, partial=False):
+    """One native call whose Sol/NAG counters follow Sol's per-context token threshold."""
+    from comfy.patcher_extension import WrapperExecutor
+    from comfyui_spectrum_krea2.adapter import diffusion
+    options = {'uuids': [uuid.UUID(int=1)], 'cond_or_uncond': [0], 'nag_on': nag_on}
+    owner = CURRENT.get().patch_policy.nag.owner
+    image = ((x.shape[-2] + 1) // 2) * ((x.shape[-1] + 1) // 2)
+    eligible = len(model.blocks) - settings.dense_layers
+
+    def forward(*args, **kwargs):
+        counters["actual_evaluations"] += 1
+        positive = context.shape[1] + image >= settings.min_tokens
+        if owner.regime(args[5]) is not False:
+            owner.stats.active_forwards += 1
+            negative = owner.negative_tokens + image >= settings.min_tokens
+            calls = (1, 1) if partial else (eligible * positive, eligible * negative)
+            owner.stats.sol_positive_sparse += calls[0]
+            owner.stats.sol_negative_sparse += calls[1]
+            counters["sparse_calls"] += sum(calls)
+        else:
+            counters["sparse_calls"] += eligible * positive
+        return model._forward(*args, **kwargs)
+
+    executor = WrapperExecutor.new_class_executor(forward, model, [partial_fn(diffusion, binding)])
+    return executor.execute(x, t, context, ref_latents=None, transformer_options=options)
+
+
+from functools import partial as partial_fn  # noqa: E402
+
+
+@pytest.mark.parametrize("config", ["both", "positive_only", "negative_only", "dense"])
+@pytest.mark.parametrize("flags", [(False, False, True, True, True), (True, True, False, False, False)],
+                         ids=["activation", "deactivation"])
+def test_production_route_predictor_follows_nag_regime_boundaries(native, nag, monkeypatch, config, flags):
+    import comfyui_spectrum_krea2.adapter as adapter
+    from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
+    model = tiny_model(native[0])
+    x, t, context = _inputs(model)  # 3 positive text tokens, 3 x 4 = 12 image tokens
+    # (min_tokens, negative text tokens) -> per-context sparsity of a guided call.
+    threshold, negative_tokens, guided_route, unguided_route = {
+        "both": (10, 4, "sol", "sol"),
+        "positive_only": (15, 2, "mixed:positive", "sol"),
+        "negative_only": (16, 6, "mixed:negative", "dense"),
+        "dense": (100, 6, "dense", "dense"),
+    }[config]
+    override, settings, counters = _simulated_sol(monkeypatch, threshold)
+    # Only the CUDA/BF16 kernel gate is replaced; the token, regime and
+    # per-context logic below is the production predictor.
+    monkeypatch.setattr(QualifiedPatches, "sparse_kernel_supported", staticmethod(lambda x, model: True))
+    monkeypatch.setattr(adapter, "matches", lambda policy, options: True)
+    binding, session = _session(model, x, Config(preset='turbo', warmup=2, tail=1, bootstrap=False,
+                                                 extrapolation_guard_enabled=False))
+    owner = nag.Krea2NAG(nag.NAGSettings(full=False), inner=model, negative_tokens=negative_tokens)
+    session.patch_policy = QualifiedPatches(sol_override=override, nag=NAGPolicy(
+        owner, owner.settings, owner.post_input, model, owner.negative))
+    routes = []
+    token = CURRENT.set(session)
+    try:
+        with torch.no_grad():
+            for step, flag in enumerate(flags):
+                session.active_step = step
+                _sol_call(model, binding, x, t, context, flag, counters, settings)
+                routes.append(next(iter(session.streams.values())).route)
+    finally:
+        CURRENT.reset(token)
+    assert session.disabled_reason is None
+    expected = [guided_route if flag else unguided_route for flag in flags]
+    # The realized route of every actual matches the prediction for its regime.
+    actual_steps = [i for i in range(len(flags)) if session.streams and routes[i] is not None]
+    assert [routes[i] for i in actual_steps] == [expected[i] for i in actual_steps], (routes, expected)
+    assert 'numerical attention route differed from the previous anchor' not in session.reasons
+    assert 'partial Sol execution excluded from forecast anchors' not in session.reasons
+    assert session.reasons['NAG sigma-window transition'] == 1
+    report = session.nag_report()
+    assert report['nag_actual'] == report['nag_actual_expected']
+
+
+def test_partial_sol_execution_never_seeds_history_or_dense_anchors(native, nag, monkeypatch):
+    import comfyui_spectrum_krea2.adapter as adapter
+    from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
+    model = tiny_model(native[0])
+    x, t, context = _inputs(model)
+    override, settings, counters = _simulated_sol(monkeypatch, 10)
+    monkeypatch.setattr(QualifiedPatches, "sparse_kernel_supported", staticmethod(lambda x, model: True))
+    monkeypatch.setattr(adapter, "matches", lambda policy, options: True)
+    binding, session = _session(model, x, Config(preset='turbo', warmup=3, tail=1, bootstrap=False,
+                                                 extrapolation_guard_enabled=False))
+    owner = nag.Krea2NAG(nag.NAGSettings(full=True), inner=model, negative_tokens=4)
+    session.patch_policy = QualifiedPatches(sol_override=override, nag=NAGPolicy(
+        owner, owner.settings, owner.post_input, model, owner.negative))
+    token = CURRENT.set(session)
+    try:
+        with torch.no_grad():
+            for step in range(2):
+                session.active_step = step
+                _sol_call(model, binding, x, t, context, True, counters, settings)
+            stream = next(iter(session.streams.values()))
+            assert stream.route == "sol" and len(stream.history.features) == 2
+            # One sparse call per context: the aggregate (2) equals a whole
+            # context's worth (2 eligible blocks), but no context is complete.
+            session.active_step = 2
+            _sol_call(model, binding, x, t, context, True, counters, settings, partial=True)
+            assert stream.route == "partial"
+            assert not stream.history.features and stream.actual_anchors == 0
+            assert session.anchor_regime_start == 3
+            assert session.reasons['partial Sol execution excluded from forecast anchors'] == 1
+            # The next step starts a new regime: it is actual, never a forecast.
+            session.active_step = 3
+            forecasts = session.counts['forecast']
+            _sol_call(model, binding, x, t, context, True, counters, settings)
+            assert session.counts['forecast'] == forecasts
+            assert stream.route == "sol" and len(stream.history.features) == 1
+    finally:
+        CURRENT.reset(token)
+    assert session.disabled_reason is None

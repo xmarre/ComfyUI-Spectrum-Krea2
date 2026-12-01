@@ -387,34 +387,61 @@ def _nag_sol_policy(providers, negative_tokens):
                             nag=NAGPolicy(owner, None, None, None, None))
 
 
-@pytest.mark.parametrize("positive_text, negative_text, expected", [
-    (16, 256, "mixed"),     # 4016 dense, 4256 sparse
-    (256, 16, "mixed"),
-    (100, 200, "sol"),      # both contexts reach 4096 tokens
-    (16, 32, "dense"),
+# 100 x 160 latent cells with 2x2 patches: 4000 image tokens; Sol threshold 4096.
+_X = SimpleNamespace(device=SimpleNamespace(type="cuda"), shape=(1, 16, 100, 160))
+_MODEL = SimpleNamespace(dtype=torch.bfloat16, patch=2)
+
+
+@pytest.mark.parametrize("positive_text, negative_text, guided, expected", [
+    (100, 200, True, "sol"),               # both contexts sparse
+    (256, 16, True, "mixed:positive"),     # only the positive context reaches the threshold
+    (16, 256, True, "mixed:negative"),     # only the negative context reaches the threshold
+    (16, 32, True, "dense"),
+    # Outside the NAG window only the positive context is evaluated.
+    (100, 200, False, "sol"),
+    (256, 16, False, "sol"),
+    (16, 256, False, "dense"),
+    (16, 32, False, "dense"),
 ])
-def test_nag_route_prediction_covers_both_attention_contexts(providers, positive_text, negative_text, expected):
+def test_nag_route_prediction_follows_the_guidance_regime(providers, positive_text, negative_text,
+                                                          guided, expected):
+    from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
     providers.counters["actual_evaluations"] = 3
     policy = _nag_sol_policy(providers, negative_text)
-    x = SimpleNamespace(device=SimpleNamespace(type="cuda"), shape=(1, 16, 100, 160))
-    model = SimpleNamespace(dtype=torch.bfloat16, patch=2)
     context = torch.zeros(1, positive_text, 8)
-    assert (100 // 2) * (160 // 2) == 4000
-    assert policy.phase(x, context, None, model) == expected
-    from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
+    assert policy.phase(_X, context, None, _MODEL, guided=guided) == expected
     single = QualifiedPatches(sol_override=providers.override)
-    assert single.phase(x, context, None, model) == ("sol" if positive_text + 4000 >= 4096 else "dense")
+    assert single.phase(_X, context, None, _MODEL) == ("sol" if positive_text + 4000 >= 4096 else "dense")
+    # Sol's dense warmup and unsupported kernels stay dense in both regimes.
+    providers.counters["actual_evaluations"] = 0
+    assert policy.phase(_X, context, None, _MODEL, guided=guided) == "dense"
+    providers.counters["actual_evaluations"] = 3
+    cpu = SimpleNamespace(device=SimpleNamespace(type="cpu"), shape=_X.shape)
+    assert policy.phase(cpu, context, None, _MODEL, guided=guided) == "dense"
 
 
-@pytest.mark.parametrize("delta, nag, expected", [
-    (0, True, "dense"), (24, True, "sol"), (12, True, "mixed"), (7, True, "partial"),
-    (0, False, "dense"), (5, False, "sol"),
+@pytest.mark.parametrize("contexts, guided, expected", [
+    ((12, 12, 0), True, "sol"),
+    ((12, 0, 0), True, "mixed:positive"),
+    ((0, 12, 0), True, "mixed:negative"),
+    ((0, 0, 0), True, "dense"),
+    # The aggregate equals one context's worth of calls, yet neither context
+    # ran entirely sparse: incomplete execution, not a mixed route.
+    ((6, 6, 0), True, "partial"),
+    ((12, 0, 1), True, "partial"),          # a context call Sol did not witness
+    (None, True, "partial"),                # no per-context evidence
+    ((12, 12, 0), False, "sol"),            # unguided: single-context rule
+    ((0, 0, 0), False, "dense"),
 ])
-def test_realized_route_counts_sparse_calls_per_nag_context(providers, delta, nag, expected):
-    from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
-    policy = _nag_sol_policy(providers, 8) if nag else QualifiedPatches(sol_override=providers.override)
+def test_realized_route_uses_per_context_sparse_calls(providers, contexts, guided, expected):
+    policy = _nag_sol_policy(providers, 8)
     settings = SimpleNamespace(dense_layers=2)
     model = SimpleNamespace(blocks=[None] * 14)  # 12 eligible blocks
+    delta = sum(contexts[:2]) if contexts is not None else 12
     before = {"sparse_calls": 10, "settings": settings}
     after = {"sparse_calls": 10 + delta, "settings": settings}
-    assert policy.realized_route(before, after, model) == expected
+    assert policy.realized_route(before, after, model, guided, contexts) == expected
+    # Counters that do not add up to Sol's aggregate are never trusted.
+    if contexts is not None and guided and delta:
+        assert policy.realized_route(before, {**after, "sparse_calls": 10 + delta + 1}, model,
+                                     guided, contexts) == "partial"

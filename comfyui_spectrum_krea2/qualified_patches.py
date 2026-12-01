@@ -260,8 +260,12 @@ class QualifiedPatches:
         from sol_h3.krea2 import spectrum_runtime_status
         return spectrum_runtime_status(self.sol_override)
 
-    def phase(self, x, context, refs, model):
-        """Predict the route of the NEXT real Krea model evaluation."""
+    def phase(self, x, context, refs, model, guided=False):
+        """Predict the route of the NEXT real Krea model evaluation.
+
+        ``guided`` is whether that evaluation runs NAG. Unguided evaluations
+        (no NAG, or outside its sigma window) attend over one context.
+        """
         if self.sol_override is None:
             return "native"
         status = self.sol_status()
@@ -273,54 +277,85 @@ class QualifiedPatches:
         if (refs or status["kernel_unavailable"] or
                 getattr(self.sol_override, "_sol_krea2_preprocess", False)):
             return "dense"
+        if not self.sparse_kernel_supported(x, model):
+            return "dense"
+        image = ((x.shape[-2] + model.patch - 1) // model.patch) * (
+            (x.shape[-1] + model.patch - 1) // model.patch)
+        positive = context.shape[1] + image >= settings.min_tokens
+        if self.nag is None or not guided:
+            return "sol" if positive else "dense"
+        # A guided evaluation runs [negative text | image] as a second Sol
+        # attention context; Sol applies its token threshold to each context.
+        negative = self.nag.owner.negative_tokens + image >= settings.min_tokens
+        return combine_context_routes("sol" if positive else "dense", "sol" if negative else "dense")
+
+    @staticmethod
+    def sparse_kernel_supported(x, model):
+        """Whether Sol's sparse kernel can serve this device, batch and dtype."""
         # Krea2's native declared DiT compute dtype drives the route;
         # the latent dtype alone does not identify QKV precision.
         if x.device.type != "cuda" or x.shape[0] != 1:
-            return "dense"
+            return False
         dtype = getattr(model, "dtype", None)
         if dtype is torch.float16:
             from sol_h3 import krea2 as sol
             probe = getattr(sol, "fp16_backend_available", None)
-            if not callable(probe) or not probe(x.device):
-                return "dense"
-        elif dtype is not torch.bfloat16:
-            return "dense"
-        image = ((x.shape[-2] + model.patch - 1) // model.patch) * (
-            (x.shape[-1] + model.patch - 1) // model.patch)
-        sparse = [context.shape[1] + image >= settings.min_tokens]
-        if self.nag is not None:
-            # NAG evaluates [negative text | image] as a second Sol attention
-            # context; Sol applies its token threshold to each context.
-            sparse.append(self.nag.owner.negative_tokens + image >= settings.min_tokens)
-        if all(sparse):
-            return "sol"
-        return "mixed" if any(sparse) else "dense"
+            return callable(probe) and bool(probe(x.device))
+        return dtype is torch.bfloat16
 
-    def realized_route(self, before, after, model):
-        return realized_route(self, before, after, model)
+    def realized_route(self, before, after, model, guided=False, contexts=None):
+        return realized_route(self, before, after, model, guided, contexts)
 
 
-def realized_route(policy, before, after, model):
+def combine_context_routes(positive, negative):
+    """Route name of a guided evaluation from its two context routes."""
+    if positive == negative:
+        return positive
+    return "mixed:positive" if positive == "sol" else "mixed:negative"
+
+
+def nag_context_counts(policy):
+    """NAG's per-context Sol sparse-call counters (CPU integers), or None."""
+    nag = getattr(policy, "nag", None)
+    stats = getattr(getattr(nag, "owner", None), "stats", None)
+    if stats is None:
+        return None
+    try:
+        return (int(stats.sol_positive_sparse), int(stats.sol_negative_sparse), int(stats.sol_unwitnessed))
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def realized_route(policy, before, after, model, guided=False, contexts=None):
     """Route a witnessed Sol evaluation actually took (``before``/``after`` statuses).
 
-    Without NAG any sparse call means "sol", as before. With NAG each
-    eligible block makes one call per context, so the sparse-call count
-    distinguishes both contexts sparse ("sol"), exactly one context sparse
-    ("mixed") and none ("dense"). Any other count (for example a kernel
-    fallback within the evaluation) is "partial", which matches no predicted
-    route and therefore never shares forecast history.
+    An unguided evaluation (no NAG, or outside its window) keeps the
+    single-context rule: any sparse call means "sol". A guided evaluation is
+    classified per context from NAG's per-context sparse-call deltas
+    (``contexts`` = after minus before of ``nag_context_counts``): each
+    context must be entirely sparse (one call per eligible block) or entirely
+    dense. Anything else, including an aggregate that merely coincides with a
+    mixed route, or counters that do not add up, is "partial".
     """
     delta = after["sparse_calls"] - before["sparse_calls"]
-    if getattr(policy, "nag", None) is None:
+    if getattr(policy, "nag", None) is None or not guided:
         return "sol" if delta > 0 else "dense"
+    if contexts is None:
+        return "partial"
+    positive, negative, unwitnessed = contexts
+    if unwitnessed or positive + negative != delta:
+        return "partial"
     eligible = max(0, len(model.blocks) - int(before["settings"].dense_layers))
-    if delta == 0:
-        return "dense"
-    if delta == 2 * eligible:
-        return "sol"
-    if delta == eligible:
-        return "mixed"
-    return "partial"
+
+    def context_route(calls):
+        if calls == 0:
+            return "dense"
+        return "sol" if calls == eligible else None
+
+    routes = (context_route(positive), context_route(negative))
+    if None in routes:
+        return "partial"
+    return combine_context_routes(*routes)
 
 
 def _topology(model_options):

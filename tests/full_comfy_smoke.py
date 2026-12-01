@@ -813,7 +813,7 @@ def main():
             return clone, owner
 
         prefixes = []
-        original_gate, original_attention = sol._can_sparse, sol.sol_attention
+        original_gate_sol, original_attention = sol._can_sparse, sol.sol_attention
         def exact_cpu(q, k, v, prefix, cfg, state):
             state.sparse_calls += 1
             prefixes.append((prefix, q.shape[2]))
@@ -821,29 +821,27 @@ def main():
                 q, k, v,
             ).transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
 
-        sparse_prefixes = {3, 6}
         def eligible(q, k, v, heads, mask, prec, skip, skip_out, kw, settings_, state, blocks):
+            # Sol's own gate order and thresholds; only the CUDA device check
+            # is omitted on this CPU runner.
             options = kw.get('transformer_options') or {}
             if options.get('block_type') != 'single' or 'img_slice' not in options:
                 return 'text_fusion', None
             if state.evaluations <= settings_.dense_evaluations:
                 return 'dense_evaluation_warmup', None
+            if options['block_index'] < settings_.dense_layers:
+                return 'dense_leading_layers', None
             assert options['img_slice'][1] == q.shape[2]
-            if options['img_slice'][0] not in sparse_prefixes:
+            if q.shape[2] < settings_.min_tokens:
                 return 'sequence_below_threshold', None
             return None, options['img_slice'][0]
 
         from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
-        original_phase = QualifiedPatches.phase
-        def cpu_oracle_phase(self, x, context, refs, inner):
-            status = self.sol_status()
-            if status is None:
-                return 'native'
-            if status['actual_evaluations'] + 1 <= status['settings'].dense_evaluations:
-                return 'dense'
-            return 'sol' if sparse_prefixes == {3, 6} else 'mixed'
+        # The production route predictor runs unchanged; only its CUDA/BF16
+        # kernel-capability gate is opened for this CPU runner.
+        original_gate = QualifiedPatches.sparse_kernel_supported
         sol._can_sparse, sol.sol_attention = eligible, exact_cpu
-        QualifiedPatches.phase = cpu_oracle_phase
+        QualifiedPatches.sparse_kernel_supported = staticmethod(lambda x, model: True)
         try:
             with_sol = sol.install(model, sol.Settings(dense_evaluations=1, dense_layers=0, min_tokens=0))
             plain_nag, plain_owner = with_nag(model)
@@ -857,17 +855,18 @@ def main():
             selected, owner = with_nag(node.apply(with_sol, preset='turbo', warmup=1, tail=1)[0])
             _, reports = sample(selected, noise, positive, negative, 1., 'euler', steps=10)
             sol_prefixes = sorted(set(prefixes))
-            # Only the negative context crosses Sol's threshold: a "mixed" route
-            # is predicted and realized consistently, so forecasting continues.
-            sparse_prefixes.clear(); sparse_prefixes.add(6)
-            mixed_selected, mixed_owner = with_nag(node.apply(with_sol, preset='turbo', warmup=1, tail=1)[0])
+            # 12 image tokens: positive context 15, negative context 18 tokens.
+            # With Sol's threshold at 16 only the negative context is sparse: the
+            # production predictor and the witnessed per-context calls agree on
+            # "mixed:negative", so forecasting continues.
+            mixed_sol = sol.install(model, sol.Settings(dense_evaluations=1, dense_layers=0, min_tokens=16))
+            mixed_selected, mixed_owner = with_nag(node.apply(mixed_sol, preset='turbo', warmup=1, tail=1)[0])
             _, mixed_reports = sample(mixed_selected, noise, positive, negative, 1., 'euler', steps=10)
-            sparse_prefixes.clear(); sparse_prefixes.update({3, 6})
             pece_selected, pece_owner = with_nag(node.apply(with_sol, preset='turbo', warmup=1, tail=1)[0])
             _, pece_reports = sample(pece_selected, noise, positive, negative, 1., 'sa_solver_pece', steps=10)
         finally:
-            QualifiedPatches.phase = original_phase
-            sol._can_sparse, sol.sol_attention = original_gate, original_attention
+            QualifiedPatches.sparse_kernel_supported = original_gate
+            sol._can_sparse, sol.sol_attention = original_gate_sol, original_attention
         report = reports[0]
         assert report['fallback'] is None and report['forecast'] > 0, report
         assert report['nag']['status'] == 'active' and report['nag']['nag_forecast'] == report['forecast'], report
@@ -882,6 +881,8 @@ def main():
         assert mixed['fallback'] is None and mixed['forecast'] > 0, mixed
         assert mixed['nag']['nag_actual'] == mixed['nag']['nag_actual_expected'] == mixed['actual'], mixed
         assert 'numerical attention route differed from the previous anchor' not in mixed['actual_reasons'], mixed
+        assert mixed_owner.stats.sol_positive_sparse == 0 and mixed_owner.stats.sol_negative_sparse > 0
+        assert mixed_owner.stats.sol_unwitnessed == 0
         mixed_owner.verify()
         records.append({'nag_sol_spectrum_mixed_route': True, **mixed})
         pece = pece_reports[0]
