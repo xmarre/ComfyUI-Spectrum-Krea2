@@ -226,4 +226,17 @@ of the evaluation sigma) before selecting a forecast or an SA-PECE skip. A
 change discards that stream's history, records `anchor_regime_start` so SA
 dense output cannot extrapolate across it, and forces actual evaluations for
 the step; a change after a sibling CFG branch was already skipped raises. NAG
-regime handling is independent of the Diff-Aid gain and Sol route tracking.
+regime handling is independent of the Diff-Aid gain.
+
+With Sol-Krea2, `phase` evaluates Sol's token threshold for both NAG contexts
+(positive text length or the snapshot's negative text length, plus image
+tokens) and predicts `sol`, `mixed` or `dense`. `realized_route` classifies a
+witnessed NAG evaluation by its sparse-call delta: `2E` is `sol`, `E` is
+`mixed`, `0` is `dense`, with `E` the blocks after Sol's dense leading layers;
+any other count is `partial` and matches no prediction. Without NAG the
+existing any-sparse-call rule is unchanged.
+
+NAG execution is witnessed rather than inferred: the native call path reads
+the installation's `stats.active_forwards` before and after the model call.
+A guided evaluation that did not increment it (a wrapper bypassed the input
+patch), or an unguided one that did, disables forecasting for the pass.

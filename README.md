@@ -201,11 +201,21 @@ each Scale-Locked pass starts a fresh Spectrum session.
 The console reports `Spectrum Krea 2: NAG-conditioned forecasting qualified`
 (or a `rejected` warning with its reason), and each summary carries a `nag`
 section: `qualified`, `status` (`active`, `native_only`, `disabled`,
-`rejected`), the configuration, `nag_actual` (guided model evaluations),
-`nag_forecast` (forecasts served from guided history) and `regime_resets`.
+`rejected`), the configuration, `nag_actual` (guided evaluations witnessed
+from NAG's own execution counter), `nag_actual_expected` (from the sigma
+window), `nag_forecast` (feature forecasts from guided history),
+`nag_pece_solver_skip` (guided SA-PECE predicted phases owned by the solver)
+and `regime_resets`. If a guided evaluation did not run NAG, forecasting is
+disabled for the pass. The installation's private negative-conditioning
+snapshot is part of the verified identity.
 
 With Sol-Krea2, both NAG attention contexts are routed through Sol with their
-own `[text | image]` prefix; the Sol route tracking is unchanged. This is
+own `[text | image]` prefix, and Sol applies its token threshold to each.
+Spectrum predicts the route from both contexts: `sol` (both sparse), `mixed`
+(one sparse, typically when the negative and positive prompts differ in length
+near the threshold) or `dense`. A witnessed evaluation is classified by its
+sparse-call count; any other count (`partial`, for example a kernel fallback
+inside the evaluation) never shares history with a predicted route. This is
 verified with Sol's real wrappers and an exact CPU stand-in for its kernel,
 not on GPU.
 
