@@ -34,6 +34,9 @@ def call_contract(session, inner, x, context, ref_latents, options, kwargs):
         return "conditioning encoder is incompatible"
     if not matches(session.patch_policy, options):
         return "external transformer modifications are active"
+    nag = getattr(session.patch_policy, "nag", None)
+    if nag is not None and nag.inner is not inner:
+        return "NAG is bound to another Krea 2 model"
     if kwargs.get("control") is not None:
         return "control conditioning is active"
     unknown = set(kwargs) - {"control", "ref_latents_method"}
@@ -92,6 +95,49 @@ def enter_diffaid_regime(session, stream, options, x, step):
     session.diffaid_regime = regime
 
 
+def nag_skip_transition(session, options):
+    """Return (changed, reason) for a solver-owned skip under NAG."""
+    nag = getattr(session.patch_policy, "nag", None)
+    if nag is None:
+        return False, None
+    try:
+        regime = nag.regime(options)
+    except RuntimeError as exc:
+        return False, str(exc)
+    if regime is None:
+        return False, None
+    return session.nag_regime is UNOBSERVED or session.nag_regime != regime, None
+
+
+def enter_nag_regime(session, stream, options, step):
+    """Discard history across a NAG sigma-window boundary.
+
+    Returns True when this evaluation is NAG-guided. Inside the window the
+    NAG-guided operator is a fixed function of the sampling state; across its
+    boundary no retained anchor predicts the other operator.
+    """
+    nag = getattr(session.patch_policy, "nag", None)
+    if nag is None:
+        return False
+    regime = nag.regime(options)
+    if regime is None:
+        return True
+    stream_changed = stream.nag_regime is not UNOBSERVED and stream.nag_regime != regime
+    global_changed = session.nag_regime is not UNOBSERVED and session.nag_regime != regime
+    if stream_changed:
+        stream.history.clear()
+        stream.last_actual = -1
+        stream.actual_anchors = 0
+    if global_changed or stream_changed:
+        # SA dense-output anchors are shared by all streams.
+        session.anchor_regime_start = max(session.anchor_regime_start, step)
+        session.reason("NAG sigma-window transition")
+        session.counts["nag_regime_reset"] += 1
+    stream.nag_regime = regime
+    session.nag_regime = regime
+    return bool(regime)
+
+
 def note_route(session, step, kind, realized):
     """Record a realized route; exclude a step whose branches mixed routes.
 
@@ -141,6 +187,10 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
         result = executor(x, timesteps, context, attention_mask, ref_latents, options, **kwargs)
         if session is not None and session.binding is binding:
             session.counts["actual"] += 1
+            nag = getattr(session.patch_policy, "nag", None)
+            if nag is not None:
+                # Report-only: the evaluation already ran under this regime.
+                session.counts["nag_actual"] += int(nag.regime(options) is not False)
             session.note_decision("actual", options)
         return result
     if session is None or session.binding is not binding:
@@ -167,6 +217,10 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
         transition = "Diff-Aid sigma-window transition"
         if reason is None:
             regime_changed, reason = diffaid_skip_transition(session, options, x)
+        if reason is None and not regime_changed:
+            nag_changed, reason = nag_skip_transition(session, options)
+            if nag_changed:
+                regime_changed, transition = True, "NAG sigma-window transition"
         if (reason is None and not regime_changed and session.attention_route is not None
                 and skip_phase != session.attention_route):
             # The skip would extrapolate anchors evaluated under another
@@ -265,6 +319,11 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
     except DiffAidGainUnavailable as exc:
         session.disable(str(exc))
         return native()
+    try:
+        nag_guided = enter_nag_regime(session, stream, options, step)
+    except RuntimeError as exc:
+        session.disable("NAG regime unavailable: " + str(exc))
+        return native()
     mode = session.forecast_mode(stream)
     if step > 0 and (session.anchor_regime_start == step or
                      session.force_native_step == step):
@@ -294,6 +353,7 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
         else:
             stream.last_step = step
             session.counts["forecast"] += 1
+            session.counts["nag_forecast"] += int(nag_guided)
             session.note_decision(mode, options, stream=stream)
             session.served_forecast = True
             if mode == "bootstrap":

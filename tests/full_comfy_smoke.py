@@ -20,6 +20,7 @@ def main():
     p.add_argument('--kj-root',type=pathlib.Path)
     p.add_argument('--kj-legacy-root',type=pathlib.Path)
     p.add_argument('--kj-older-root',type=pathlib.Path)
+    p.add_argument('--slrd-root',type=pathlib.Path)
     args=p.parse_args()
     sys.path[:0]=[str(args.comfy_root.resolve()),str(pathlib.Path(__file__).resolve().parents[1])]
     sys.argv=[sys.argv[0],'--cpu','--use-pytorch-cross-attention','--disable-all-custom-nodes']
@@ -787,6 +788,83 @@ def main():
             assert report["actual"] + report["forecast"] == 14, report
             assert CURRENT.get() is None and CAPTURE.get() is None
             records.append({"kj_sol_diffaid_er_sde": True, **report})
+
+    if args.slrd_root and args.sol_root:
+        # Scale-Locked Krea 2 NAG + real Sol wrapper stack + Spectrum on the
+        # real CFGGuider path. Sol's CUDA kernel is replaced by its exact CPU
+        # oracle (as above) so the sparse route executes for both NAG contexts.
+        import importlib.util
+        if str(args.sol_root.resolve()) not in sys.path:
+            sys.path.insert(0, str(args.sol_root.resolve()))
+        from sol_h3 import krea2 as sol
+        spec = importlib.util.spec_from_file_location(
+            'slrd_full_smoke.krea2_nag', args.slrd_root.resolve() / 'krea2_nag.py')
+        nag = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = nag
+        spec.loader.exec_module(nag)
+        noise = torch.randn(1,16,1,5,7)
+        positive = [[torch.randn(1,3,32),{}]]
+        negative = [[torch.randn(1,6,32),{}]]
+        settings = nag.NAGSettings(scale=3.0, tau=2.5, alpha=0.25)
+
+        def with_nag(patcher):
+            clone = patcher.clone()
+            owner = nag.install(clone.model_options, clone, settings, negative, 'planner')
+            return clone, owner
+
+        prefixes = []
+        original_gate, original_attention = sol._can_sparse, sol.sol_attention
+        def exact_cpu(q, k, v, prefix, cfg, state):
+            state.sparse_calls += 1
+            prefixes.append((prefix, q.shape[2]))
+            return torch.nn.functional.scaled_dot_product_attention(
+                q, k, v,
+            ).transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
+
+        def eligible(q, k, v, heads, mask, prec, skip, skip_out, kw, settings_, state, blocks):
+            options = kw.get('transformer_options') or {}
+            if options.get('block_type') != 'single' or 'img_slice' not in options:
+                return 'text_fusion', None
+            if state.evaluations <= settings_.dense_evaluations:
+                return 'dense_evaluation_warmup', None
+            assert options['img_slice'][1] == q.shape[2]
+            return None, options['img_slice'][0]
+
+        from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
+        original_phase = QualifiedPatches.phase
+        def cpu_oracle_phase(self, x, context, refs, inner):
+            status = self.sol_status()
+            if status is None:
+                return 'native'
+            return ('dense' if status['actual_evaluations'] + 1 <=
+                    status['settings'].dense_evaluations else 'sol')
+        sol._can_sparse, sol.sol_attention = eligible, exact_cpu
+        QualifiedPatches.phase = cpu_oracle_phase
+        try:
+            with_sol = sol.install(model, sol.Settings(dense_evaluations=1, dense_layers=0, min_tokens=0))
+            plain_nag, plain_owner = with_nag(model)
+            reference, _ = sample(plain_nag, noise, positive, negative, 1., 'euler', steps=10)
+            native_sol, native_owner = with_nag(node.apply(with_sol, window=0)[0])
+            exact, reports = sample(native_sol, noise, positive, negative, 1., 'euler', steps=10)
+            # The exact CPU Sol oracle executes NAG's two contexts like dense attention.
+            torch.testing.assert_close(exact, reference, atol=1e-5, rtol=1e-5)
+            assert reports[0]['nag']['qualified'] and reports[0]['forecast'] == 0, reports
+            prefixes.clear()
+            selected, owner = with_nag(node.apply(with_sol, preset='turbo', warmup=1, tail=1)[0])
+            _, reports = sample(selected, noise, positive, negative, 1., 'euler', steps=10)
+        finally:
+            QualifiedPatches.phase = original_phase
+            sol._can_sparse, sol.sol_attention = original_gate, original_attention
+        report = reports[0]
+        assert report['fallback'] is None and report['forecast'] > 0, report
+        assert report['nag']['status'] == 'active' and report['nag']['nag_forecast'] == report['forecast'], report
+        assert report['nag']['nag_actual'] == report['actual'] == owner.stats.active_forwards, (report, owner.stats)
+        assert report['actual_reasons'].get('numerical attention backend transition', 0) >= 1, report
+        owner.verify()
+        image = (5 // 2 + 1) * (7 // 2 + 1)
+        # Both NAG contexts reach Sol with their own [text | image] prefix.
+        assert sorted(set(prefixes)) == [(3, 3 + image), (6, 6 + image)], sorted(set(prefixes))
+        records.append({'nag_sol_spectrum': True, **report})
 
     print(json.dumps({'full_native_cases':len(records),'records':records},sort_keys=True))
 

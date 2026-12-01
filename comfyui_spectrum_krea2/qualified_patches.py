@@ -2,7 +2,8 @@
 # Copyright (c) 2026 xmarre
 """Narrow, runtime-verified Krea 2 attention-patch interoperability.
 
-Only the reviewed Sol-Krea2 and Krea2 Diff-Aid implementations are eligible.
+Only the reviewed Sol-Krea2, Krea2 Diff-Aid, ModeExplorer and Scale-Locked
+Krea 2 NAG implementations are eligible.
 Unknown patches, wrapper owners and model-function decorators fail closed.
 """
 from dataclasses import dataclass
@@ -11,12 +12,14 @@ import sys
 
 import torch
 
-CONTRACT_REVISION = "qualified-krea2-v4"
+CONTRACT_REVISION = "qualified-krea2-v5"
 SOL_KEY = "sol_krea2_sparse_attention_v1"
 MODE_EXPLORER_KEY = "mode_explorer_krea2"
 SPECTRUM_KEY = "spectrum_krea2"
 DIFFAID_WRAPPER = "diffaid_krea2_text_residual"
 KJ_PREVIEW_KEY = "kj_preview_override"
+# Scale-Locked Krea 2 Normalized Attention Guidance (krea2_nag.py, API 1).
+NAG_KEY = "krea2_nag_v1"
 # KJNodes Model Preview Override is an OUTER_SAMPLE observer, not a
 # denoiser or sampler replacement. Once the native sampler wrapper is entered,
 # validate its *effective* solver, patches, conditioning and per-step callback
@@ -181,6 +184,51 @@ def _mode_explorer_contract(entries, patches):
 
 
 @dataclass(frozen=True)
+class NAGPolicy:
+    """A verified Krea 2 NAG installation of one sampler invocation.
+
+    The owner's settings are a frozen dataclass and its negative conditioning
+    tensor is fixed at installation, so the guided operator only changes at
+    the sigma-window boundary that ``regime`` reports.
+    """
+    owner: object
+    settings: object
+    post_input: object
+    inner: object
+
+    def regime(self, options):
+        """NAG on/off for the NEXT evaluation; None while it cannot change."""
+        return self.owner.regime(options)
+
+    def describe(self):
+        return "stage=%s %s" % (self.owner.stage, self.settings.describe())
+
+
+def _nag_contract(trans, patches):
+    """Return (policy, reason) for a Scale-Locked Krea 2 NAG installation."""
+    owner = trans.get(NAG_KEY)
+    post = patches.get("post_input")
+    if owner is None:
+        # Any other input patch remains an unknown external modification.
+        return None, ("external transformer patches or wrappers are active" if "post_input" in patches else None)
+    module = sys.modules.get(type(owner).__module__)
+    settings = getattr(owner, "settings", None)
+    post_input = getattr(owner, "post_input", None)
+    if (module is None or not module.__name__.endswith("krea2_nag")
+            or getattr(module, "API_VERSION", None) != 1
+            or type(owner) is not getattr(module, "Krea2NAG", None)
+            or getattr(owner, "api", None) != 1
+            or type(settings) is not getattr(module, "NAGSettings", None)
+            or type(post_input) is not getattr(module, "_PostInput", None)
+            or post_input.owner is not owner
+            or not isinstance(post, list) or len(post) != 1 or post[0] is not post_input
+            or getattr(owner, "stage", None) not in ("planner", "highres")
+            or settings.identity):
+        return None, "unverified Krea 2 NAG patch ownership"
+    return NAGPolicy(owner, settings, post_input, getattr(owner, "inner", None)), None
+
+
+@dataclass(frozen=True)
 class QualifiedPatches:
     sol_override: object = None
     diffaid_patch: object = None
@@ -193,6 +241,7 @@ class QualifiedPatches:
     # Diff-Aid config object admitted with its owner, full window included.
     diffaid_config: object = None
     mode_explorer: ModeExplorerPolicy | None = None
+    nag: NAGPolicy | None = None
 
     def diffaid_regime(self, options, x):
         """Diff-Aid gain of the NEXT evaluation; None while it cannot change."""
@@ -271,6 +320,7 @@ def _topology(model_options):
             "; replace=" + ",".join(sorted(replace_names)[:12]) +
             "; wrappers=" + ",".join(sorted(wrappers)[:16]) +
             "; sol_marker=" + str(SOL_KEY in trans) +
+            "; nag_marker=" + str(NAG_KEY in trans) +
             "; sol_owner=" + str(getattr(override, "_sol_krea2_owner", None) is not None) +
             "; model_wrapper=" + owner[:64])
 
@@ -323,13 +373,22 @@ def qualify(model_options):
     diffaid_patch, diffaid_wrapper, diffaid_window = None, None, None
     fn_wrapper = model_options.get("model_function_wrapper")
     patches = trans.get("patches", {}) or {}
-    if not isinstance(patches, dict) or set(patches) - {"attn1_patch", "attn1_output_patch"}:
+    if not isinstance(patches, dict) or set(patches) - {"attn1_patch", "attn1_output_patch", "post_input"}:
         return None, "external transformer patches or wrappers are active"
+    nag, nag_reason = _nag_contract(trans, patches)
+    if nag_reason:
+        return None, nag_reason
+    if nag is not None and (patches.get("attn1_patch") or patches.get("attn1_output_patch")
+                            or fn_wrapper is not None
+                            or any(k in (MODE_EXPLORER_KEY, DIFFAID_WRAPPER) for _, k, _ in entries)):
+        # NAG appends negative text rows that position-based attention
+        # patches would treat as image tokens.
+        return None, "Krea 2 NAG combined with Diff-Aid or ModeExplorer attention modifications is not qualified"
     mode_explorer = _mode_explorer_contract(entries, patches)
     if (any(k == MODE_EXPLORER_KEY for _, k, _ in entries)
             or "attn1_output_patch" in patches) and mode_explorer is None:
         return None, "unverified ModeExplorer patch or wrapper ownership"
-    diffaid_patches = {k: v for k, v in patches.items() if k != "attn1_output_patch"}
+    diffaid_patches = {k: v for k, v in patches.items() if k not in ("attn1_output_patch", "post_input")}
     if mode_explorer is not None and (fn_wrapper is not None or diffaid_patches or
                                       any(k == DIFFAID_WRAPPER for _, k, _ in entries)):
         return None, "ModeExplorer and Diff-Aid combined attention modifications are not qualified"
@@ -411,7 +470,7 @@ def qualify(model_options):
         getattr(type(kj_preview).__call__, "__code__", None) if kj_preview is not None else None,
         frozen, diffaid_window,
         config if (diffaid_patch is not None or diffaid_wrapper is not None) else None,
-        mode_explorer,
+        mode_explorer, nag,
     ), None
 
 
@@ -446,6 +505,13 @@ def matches(policy, trans):
                 or mode.guidance_pending is not getattr(module, "guidance_pending", None)
                 or mode.feature_attempted is not getattr(module, "native_feature_attempted", None)):
             return False
+    if policy.nag is not None:
+        expected["post_input"] = [policy.nag.post_input]
+        if (trans.get(NAG_KEY) is not policy.nag.owner
+                or getattr(policy.nag.owner, "settings", None) is not policy.nag.settings):
+            return False
+    elif trans.get(NAG_KEY) is not None:
+        return False
     if patches != expected:
         return False
     if policy.sol_override is not None and trans.get("optimized_attention_override") is not policy.sol_override:
