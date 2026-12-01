@@ -177,6 +177,38 @@ and checkpoint, including close-up detail at the last resolution stage.
 Scale-Locked Regenerate skips fully composition-locked high-resolution denoiser calls for its ten offered native solvers. The **separate Spectrum acceleration layer** supports Euler, DPM++ 2M, RES Multistep, Gradient Estimation, DEIS, iPNDM, iPNDM-V, **ER-SDE**, **SA-Solver**, and **SA-Solver PECE** when native source contracts match. A forecast replaces one denoised prediction; every solver retains its original numerical update and history, except that SA-Solver keeps forecasts out of its Adams history and replaces forecasts on stochastic inputs with an actual-anchor value (see docs/ARCHITECTURE.md). ER-SDE continues to inject native stochastic noise (or runs in its explicitly selected ODE mode). The native first-sigma flow correction is also applied to Spectrum history coordinates. ER-SDE accepts validated `max_stage`, `s_noise`, `noise_scaler` and `noise_sampler` options; unrecognized overrides and modified solver or sigma conversion source require native fallback. Scale-Locked's ER-SDE noise sampler couples per-step Gaussian increments across planner and target resolutions. All structural/CPU results are separate from real Krea 2 checkpoint quality and CUDA throughput, which require matched-seed evaluation.
 
 
+### Scale-Locked Krea 2 NAG
+
+The Scale-Locked Krea 2 sampler's Normalized Attention Guidance (NAG) installs
+a native `post_input` patch on each guided pass and arms an attention override
+only inside each guided model evaluation. Spectrum qualifies exactly that
+installation (Scale-Locked `krea2_nag`, API 1): the patch object, its owner,
+the frozen settings and the bound model are verified at sampler entry and on
+every model call. Any other input patch, NAG combined with ModeExplorer,
+Diff-Aid or other attention patches, or NAG bound to another model falls back
+to native evaluation with the reason logged.
+
+Actual evaluations of a guided pass capture NAG-conditioned final-layer
+features, so forecasts extrapolate the guided model. A partial NAG sigma
+window changes the evaluated operator at its boundary. Spectrum queries the
+NAG regime of each evaluation before it serves a forecast or an SA-PECE
+solver-owned skip; at a boundary it discards retained history, starts a new
+dense-output regime and runs the real model, exactly as for a Diff-Aid gain
+change. The forecast-budget table above applies with "NAG window boundary" in
+place of "Diff-Aid gain change". Stage scope is fixed per sampler call, and
+each Scale-Locked pass starts a fresh Spectrum session.
+
+The console reports `Spectrum Krea 2: NAG-conditioned forecasting qualified`
+(or a `rejected` warning with its reason), and each summary carries a `nag`
+section: `qualified`, `status` (`active`, `native_only`, `disabled`,
+`rejected`), the configuration, `nag_actual` (guided model evaluations),
+`nag_forecast` (forecasts served from guided history) and `regime_resets`.
+
+With Sol-Krea2, both NAG attention contexts are routed through Sol with their
+own `[text | image]` prefix; the Sol route tracking is unchanged. This is
+verified with Sol's real wrappers and an exact CPU stand-in for its kernel,
+not on GPU.
+
 ### ModeExplorer scheduling and traces
 
 Connect **MODEL → ModeExplorer → optional Sol-Krea2 → Spectrum → sampler**.

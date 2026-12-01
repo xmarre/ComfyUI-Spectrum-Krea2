@@ -195,3 +195,35 @@ supports the runtime predicate. Full mode bypasses that regime override. Debug r
 record actual and forecast dispatch, rejected candidates, and the retained anchors
 associated with a feature edit attempt. Stochastic solver transitions and the
 Scale-Locked stage policy remain owned by Spectrum and the outer sampler.
+
+
+### Scale-Locked Krea 2 NAG qualification
+
+Scale-Locked's Krea 2 NAG appends the negative text rows after the image rows
+through a native `post_input` patch and, for that evaluation only, installs an
+attention override that evaluates `[positive text | image]` and
+`[negative text | image]` and returns NAG-guided image attention to the native
+gate and output projection. Native output selection, and therefore the capture
+slice `combined[:, text_length:text_length + image_tokens]`, still addresses
+exactly the generated-image rows; `text_length` is the positive context length.
+The extra trailing rows are never captured, and forecast projection uses only
+predicted image rows.
+
+`qualified_patches` admits the installation only when the `krea2_nag_v1`
+transformer option holds a `Krea2NAG` instance from a module named
+`*krea2_nag` with `API_VERSION == 1`, its `NAGSettings` are not an identity,
+its stage is `planner` or `highres`, and `patches["post_input"]` is exactly its
+own `_PostInput`. `matches` re-checks owner, settings object and patch identity
+for every model call; `call_contract` also requires the owner's bound model to
+be the session model. Because the override is armed inside the model forward
+after these checks, it never appears in the options Spectrum validates, and a
+static Sol-Krea2 override remains the qualified attention owner.
+
+NAG has two operator regimes per pass: guided and unguided. With a full sigma
+window the regime is constant and needs no per-call query. With a partial
+window the adapter evaluates the NAG regime of the current call (one host read
+of the evaluation sigma) before selecting a forecast or an SA-PECE skip. A
+change discards that stream's history, records `anchor_regime_start` so SA
+dense output cannot extrapolate across it, and forces actual evaluations for
+the step; a change after a sibling CFG branch was already skipped raises. NAG
+regime handling is independent of the Diff-Aid gain and Sol route tracking.
