@@ -228,13 +228,22 @@ dense output cannot extrapolate across it, and forces actual evaluations for
 the step; a change after a sibling CFG branch was already skipped raises. NAG
 regime handling is independent of the Diff-Aid gain.
 
-With Sol-Krea2, `phase` evaluates Sol's token threshold for both NAG contexts
-(positive text length or the snapshot's negative text length, plus image
-tokens) and predicts `sol`, `mixed` or `dense`. `realized_route` classifies a
-witnessed NAG evaluation by its sparse-call delta: `2E` is `sol`, `E` is
-`mixed`, `0` is `dense`, with `E` the blocks after Sol's dense leading layers;
-any other count is `partial` and matches no prediction. Without NAG the
-existing any-sparse-call rule is unchanged.
+With Sol-Krea2, the adapter first determines whether the evaluation is guided
+(the NAG regime of its sigma) and passes that to `phase` and
+`realized_route`, for predictor and corrector evaluations, feature forecasts
+and solver-owned SA-PECE skips. Unguided evaluations use the single-context
+rule unchanged. For a guided evaluation `phase` evaluates Sol's token
+threshold for both contexts (positive text length or the snapshot's negative
+text length, plus image tokens) and predicts `sol`, `mixed:positive`,
+`mixed:negative` or `dense`. NAG's attention override reads Sol's runtime
+sparse-call counter around each context call and accumulates it per context
+(CPU integers, no synchronization). `realized_route` requires each context's
+delta to be `0` or `E` (the blocks after Sol's dense leading layers), the two
+deltas to sum to Sol's aggregate delta, and every context call to be
+witnessed; otherwise the route is `partial`. A partial predictor evaluation is
+not observed into history, clears its stream and sets `anchor_regime_start`
+to the next step; a partial correction also moves `anchor_regime_start` past
+its step, so neither can serve as an SA dense-output anchor.
 
 NAG execution is witnessed rather than inferred: the native call path reads
 the installation's `stats.active_forwards` before and after the model call.

@@ -209,15 +209,20 @@ and `regime_resets`. If a guided evaluation did not run NAG, forecasting is
 disabled for the pass. The installation's private negative-conditioning
 snapshot is part of the verified identity.
 
-With Sol-Krea2, both NAG attention contexts are routed through Sol with their
-own `[text | image]` prefix, and Sol applies its token threshold to each.
-Spectrum predicts the route from both contexts: `sol` (both sparse), `mixed`
-(one sparse, typically when the negative and positive prompts differ in length
-near the threshold) or `dense`. A witnessed evaluation is classified by its
-sparse-call count; any other count (`partial`, for example a kernel fallback
-inside the evaluation) never shares history with a predicted route. This is
-verified with Sol's real wrappers and an exact CPU stand-in for its kernel,
-not on GPU.
+With Sol-Krea2, both NAG attention contexts of a guided evaluation are routed
+through Sol with their own `[text | image]` prefix, and Sol applies its token
+threshold to each. Spectrum predicts the route for the evaluation's actual
+guidance regime: outside the NAG window only the positive context is attended
+(`sol` or `dense`, as without NAG); inside it the route is `sol` (both
+contexts sparse), `mixed:positive` or `mixed:negative` (one context sparse,
+typically when the prompts differ in length near the threshold) or `dense`.
+The witnessed route of a guided evaluation comes from NAG's per-context Sol
+sparse-call counters: each context must be entirely sparse or entirely dense.
+Anything else is `partial` (for example a kernel fallback within the
+evaluation, even if the total count matches a mixed route); a partial
+evaluation never enters or seeds forecast history and starts a new regime at
+the next step. This is verified with Sol's real wrappers and an exact CPU
+stand-in for its kernel, not on GPU.
 
 ### ModeExplorer scheduling and traces
 
