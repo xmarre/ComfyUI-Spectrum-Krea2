@@ -102,7 +102,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: xmarre/ComfyUI-ScaleLockedResidualDiffusion
-          ref: 0c16d26dcc618f7077406ea10192b8d24d2b6c27
+          ref: 378554c2cdf68d222ab35b4b59e35ddc7f3f8c07
           path: _slrd
       - name: Install full native CPU integration dependencies
         run: |
