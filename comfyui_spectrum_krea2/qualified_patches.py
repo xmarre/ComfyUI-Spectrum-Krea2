@@ -197,6 +197,7 @@ class NAGPolicy:
     inner: object
     # The private negative-conditioning snapshot of this installation.
     negative: object = None
+    attention_override: object = None
 
     def regime(self, options):
         """NAG on/off for the NEXT evaluation; None while it cannot change."""
@@ -230,7 +231,13 @@ def _nag_contract(trans, patches):
             or type(getattr(getattr(owner, "stats", None), "active_forwards", None)) is not int
             or settings.identity):
         return None, "unverified Krea 2 NAG patch ownership"
-    return NAGPolicy(owner, settings, post_input, getattr(owner, "inner", None), owner.negative), None
+    override = trans.get("optimized_attention_override")
+    supported = getattr(module, "attention_override_supported", None)
+    if override is not None and not (
+            callable(supported) and supported(override)
+            or getattr(override, "_sol_krea2_owner", None) is not None):
+        return None, "unverified Krea 2 NAG attention override"
+    return NAGPolicy(owner, settings, post_input, getattr(owner, "inner", None), owner.negative, override), None
 
 
 @dataclass(frozen=True)
@@ -452,13 +459,16 @@ def qualify(model_options):
     nag, nag_reason = _nag_contract(trans, patches)
     if nag_reason:
         return None, nag_reason
-    if nag is not None and (patches.get("attn1_patch") or patches.get("attn1_output_patch")
-                            or fn_wrapper is not None
-                            or any(k in (MODE_EXPLORER_KEY, DIFFAID_WRAPPER) for _, k, _ in entries)):
-        # NAG appends negative text rows that position-based attention
-        # patches would treat as image tokens.
-        return None, "Krea 2 NAG combined with Diff-Aid or ModeExplorer attention modifications is not qualified"
     mode_explorer = _mode_explorer_contract(entries, patches)
+    if nag is not None:
+        module = sys.modules.get(type(nag.owner).__module__)
+        verify_mode = getattr(module, "_verified_mode_explorer", None)
+        mode_present = patches.get("attn1_output_patch") or any(k == MODE_EXPLORER_KEY for _, k, _ in entries)
+        if (patches.get("attn1_patch") or fn_wrapper is not None
+                or any(k == DIFFAID_WRAPPER for _, k, _ in entries)
+                or (mode_present and (mode_explorer is None or not callable(verify_mode)
+                                      or not verify_mode(model_options)))):
+            return None, "Krea 2 NAG combined with Diff-Aid or unverified ModeExplorer attention modifications is not qualified"
     if (any(k == MODE_EXPLORER_KEY for _, k, _ in entries)
             or "attn1_output_patch" in patches) and mode_explorer is None:
         return None, "unverified ModeExplorer patch or wrapper ownership"
@@ -583,8 +593,14 @@ def matches(policy, trans):
         expected["post_input"] = [policy.nag.post_input]
         if (trans.get(NAG_KEY) is not policy.nag.owner
                 or getattr(policy.nag.owner, "settings", None) is not policy.nag.settings
-                or getattr(policy.nag.owner, "negative", None) is not policy.nag.negative):
+                or getattr(policy.nag.owner, "negative", None) is not policy.nag.negative
+                or trans.get("optimized_attention_override") is not policy.nag.attention_override):
             return False
+        if policy.mode_explorer is not None:
+            module = sys.modules.get(type(policy.nag.owner).__module__)
+            verify_mode = getattr(module, "_verified_mode_explorer", None)
+            if not callable(verify_mode) or not verify_mode({"transformer_options": trans}):
+                return False
     elif trans.get(NAG_KEY) is not None:
         return False
     if patches != expected:
