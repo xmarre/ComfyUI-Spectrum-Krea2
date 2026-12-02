@@ -291,7 +291,7 @@ def test_fallback_diagnostic_reports_only_names_and_owner(providers):
     assert "unknown_patch" in detail and "attn1_patch" in detail
     assert "sol_marker=True" in detail
     assert "SharedTimestepWrapper" in detail
-    assert CONTRACT_REVISION == "qualified-krea2-v4"
+    assert CONTRACT_REVISION == "qualified-krea2-v5"
 
 
 def test_kj_preview_registration_is_version_independent(providers):
@@ -377,3 +377,88 @@ def test_replaced_full_window_diffaid_config_fails_matches(providers, residual):
     owner = policy.diffaid_wrapper if residual else policy.diffaid_patch
     owner.config = SimpleNamespace(sigma_start=0.0, sigma_end=0.5, sigma_ramp=0.0)
     assert not matches(policy, trans)
+
+
+
+def _nag_sol_policy(providers, negative_tokens):
+    from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches, NAGPolicy
+    owner = SimpleNamespace(negative_tokens=negative_tokens)
+    return QualifiedPatches(sol_override=providers.override,
+                            nag=NAGPolicy(owner, None, None, None, None))
+
+
+# 100 x 160 latent cells with 2x2 patches: 4000 image tokens; Sol threshold 4096.
+_X = SimpleNamespace(device=SimpleNamespace(type="cuda"), shape=(1, 16, 100, 160))
+_MODEL = SimpleNamespace(dtype=torch.bfloat16, patch=2)
+
+
+@pytest.mark.parametrize("positive_text, negative_text, guided, expected", [
+    (100, 200, True, "sol"),               # both contexts sparse
+    (256, 16, True, "mixed:positive"),     # only the positive context reaches the threshold
+    (16, 256, True, "mixed:negative"),     # only the negative context reaches the threshold
+    (16, 32, True, "dense"),
+    # Outside the NAG window only the positive context is evaluated.
+    (100, 200, False, "sol"),
+    (256, 16, False, "sol"),
+    (16, 256, False, "dense"),
+    (16, 32, False, "dense"),
+])
+def test_nag_route_prediction_follows_the_guidance_regime(providers, positive_text, negative_text,
+                                                          guided, expected):
+    from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
+    providers.counters["actual_evaluations"] = 3
+    policy = _nag_sol_policy(providers, negative_text)
+    context = torch.zeros(1, positive_text, 8)
+    assert policy.phase(_X, context, None, _MODEL, guided=guided) == expected
+    single = QualifiedPatches(sol_override=providers.override)
+    assert single.phase(_X, context, None, _MODEL) == ("sol" if positive_text + 4000 >= 4096 else "dense")
+    # Sol's dense warmup and unsupported kernels stay dense in both regimes.
+    providers.counters["actual_evaluations"] = 0
+    assert policy.phase(_X, context, None, _MODEL, guided=guided) == "dense"
+    providers.counters["actual_evaluations"] = 3
+    cpu = SimpleNamespace(device=SimpleNamespace(type="cpu"), shape=_X.shape)
+    assert policy.phase(cpu, context, None, _MODEL, guided=guided) == "dense"
+
+
+@pytest.mark.parametrize("contexts, guided, expected", [
+    ((12, 12, 0), True, "sol"),
+    ((12, 0, 0), True, "mixed:positive"),
+    ((0, 12, 0), True, "mixed:negative"),
+    ((0, 0, 0), True, "dense"),
+    # The aggregate equals one context's worth of calls, yet neither context
+    # ran entirely sparse: incomplete execution, not a mixed route.
+    ((6, 6, 0), True, "partial"),
+    ((12, 0, 1), True, "partial"),          # a context call Sol did not witness
+    (None, True, "partial"),                # no per-context evidence
+    ((12, 12, 0), False, "sol"),            # unguided: single-context rule
+    ((0, 0, 0), False, "dense"),
+])
+def test_realized_route_uses_per_context_sparse_calls(providers, contexts, guided, expected):
+    policy = _nag_sol_policy(providers, 8)
+    settings = SimpleNamespace(dense_layers=2)
+    model = SimpleNamespace(blocks=[None] * 14)  # 12 eligible blocks
+    delta = sum(contexts[:2]) if contexts is not None else 12
+    before = {"sparse_calls": 10, "settings": settings}
+    after = {"sparse_calls": 10 + delta, "settings": settings}
+    assert policy.realized_route(before, after, model, guided, contexts) == expected
+    # Counters that do not add up to Sol's aggregate are never trusted.
+    if contexts is not None and guided and delta:
+        assert policy.realized_route(before, {**after, "sparse_calls": 10 + delta + 1}, model,
+                                     guided, contexts) == "partial"
+
+
+@pytest.mark.parametrize("dense_layers, expected", [(13, "sol"), (14, "dense"), (20, "dense")])
+def test_route_prediction_is_dense_without_sparse_eligible_layers(providers, dense_layers, expected):
+    from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
+    providers.counters["actual_evaluations"] = 3
+    status = sys.modules["sol_h3.krea2"].spectrum_runtime_status(providers.override)
+    status["settings"].dense_layers = dense_layers
+    model = SimpleNamespace(dtype=torch.bfloat16, patch=2, blocks=[None] * 14)
+    context = torch.zeros(1, 200, 8)
+    try:
+        for policy, kwargs in ((QualifiedPatches(sol_override=providers.override), {}),
+                               (_nag_sol_policy(providers, 200), {"guided": True}),
+                               (_nag_sol_policy(providers, 200), {"guided": False})):
+            assert policy.phase(_X, context, None, model, **kwargs) == expected
+    finally:
+        status["settings"].dense_layers = 2

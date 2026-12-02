@@ -2,7 +2,8 @@
 # Copyright (c) 2026 xmarre
 """Narrow, runtime-verified Krea 2 attention-patch interoperability.
 
-Only the reviewed Sol-Krea2 and Krea2 Diff-Aid implementations are eligible.
+Only the reviewed Sol-Krea2, Krea2 Diff-Aid, ModeExplorer and Scale-Locked
+Krea 2 NAG implementations are eligible.
 Unknown patches, wrapper owners and model-function decorators fail closed.
 """
 from dataclasses import dataclass
@@ -11,12 +12,14 @@ import sys
 
 import torch
 
-CONTRACT_REVISION = "qualified-krea2-v4"
+CONTRACT_REVISION = "qualified-krea2-v5"
 SOL_KEY = "sol_krea2_sparse_attention_v1"
 MODE_EXPLORER_KEY = "mode_explorer_krea2"
 SPECTRUM_KEY = "spectrum_krea2"
 DIFFAID_WRAPPER = "diffaid_krea2_text_residual"
 KJ_PREVIEW_KEY = "kj_preview_override"
+# Scale-Locked Krea 2 Normalized Attention Guidance (krea2_nag.py, API 1).
+NAG_KEY = "krea2_nag_v1"
 # KJNodes Model Preview Override is an OUTER_SAMPLE observer, not a
 # denoiser or sampler replacement. Once the native sampler wrapper is entered,
 # validate its *effective* solver, patches, conditioning and per-step callback
@@ -181,6 +184,63 @@ def _mode_explorer_contract(entries, patches):
 
 
 @dataclass(frozen=True)
+class NAGPolicy:
+    """A verified Krea 2 NAG installation of one sampler invocation.
+
+    The owner's settings are a frozen dataclass and its negative conditioning
+    tensor is fixed at installation, so the guided operator only changes at
+    the sigma-window boundary that ``regime`` reports.
+    """
+    owner: object
+    settings: object
+    post_input: object
+    inner: object
+    # The private negative-conditioning snapshot of this installation.
+    negative: object = None
+    attention_override: object = None
+
+    def regime(self, options):
+        """NAG on/off for the NEXT evaluation; None while it cannot change."""
+        return self.owner.regime(options)
+
+    def describe(self):
+        return "stage=%s %s" % (self.owner.stage, self.settings.describe())
+
+
+def _nag_contract(trans, patches):
+    """Return (policy, reason) for a Scale-Locked Krea 2 NAG installation."""
+    owner = trans.get(NAG_KEY)
+    post = patches.get("post_input")
+    if owner is None:
+        # Any other input patch remains an unknown external modification.
+        return None, ("external transformer patches or wrappers are active" if "post_input" in patches else None)
+    module = sys.modules.get(type(owner).__module__)
+    settings = getattr(owner, "settings", None)
+    post_input = getattr(owner, "post_input", None)
+    if (module is None or not module.__name__.endswith("krea2_nag")
+            or getattr(module, "API_VERSION", None) != 1
+            or type(owner) is not getattr(module, "Krea2NAG", None)
+            or getattr(owner, "api", None) != 1
+            or type(settings) is not getattr(module, "NAGSettings", None)
+            or type(post_input) is not getattr(module, "_PostInput", None)
+            or post_input.owner is not owner
+            or not isinstance(post, list) or len(post) != 1 or post[0] is not post_input
+            or getattr(owner, "stage", None) not in ("planner", "highres")
+            or not torch.is_tensor(getattr(owner, "negative", None))
+            or type(getattr(owner, "negative_tokens", None)) is not int
+            or type(getattr(getattr(owner, "stats", None), "active_forwards", None)) is not int
+            or settings.identity):
+        return None, "unverified Krea 2 NAG patch ownership"
+    override = trans.get("optimized_attention_override")
+    supported = getattr(module, "attention_override_supported", None)
+    if override is not None and not (
+            callable(supported) and supported(override)
+            or getattr(override, "_sol_krea2_owner", None) is not None):
+        return None, "unverified Krea 2 NAG attention override"
+    return NAGPolicy(owner, settings, post_input, getattr(owner, "inner", None), owner.negative, override), None
+
+
+@dataclass(frozen=True)
 class QualifiedPatches:
     sol_override: object = None
     diffaid_patch: object = None
@@ -193,6 +253,7 @@ class QualifiedPatches:
     # Diff-Aid config object admitted with its owner, full window included.
     diffaid_config: object = None
     mode_explorer: ModeExplorerPolicy | None = None
+    nag: NAGPolicy | None = None
 
     def diffaid_regime(self, options, x):
         """Diff-Aid gain of the NEXT evaluation; None while it cannot change."""
@@ -206,8 +267,12 @@ class QualifiedPatches:
         from sol_h3.krea2 import spectrum_runtime_status
         return spectrum_runtime_status(self.sol_override)
 
-    def phase(self, x, context, refs, model):
-        """Predict the route of the NEXT real Krea model evaluation."""
+    def phase(self, x, context, refs, model, guided=False):
+        """Predict the route of the NEXT real Krea model evaluation.
+
+        ``guided`` is whether that evaluation runs NAG. Unguided evaluations
+        (no NAG, or outside its sigma window) attend over one context.
+        """
         if self.sol_override is None:
             return "native"
         status = self.sol_status()
@@ -219,24 +284,89 @@ class QualifiedPatches:
         if (refs or status["kernel_unavailable"] or
                 getattr(self.sol_override, "_sol_krea2_preprocess", False)):
             return "dense"
+        if not self.sparse_kernel_supported(x, model):
+            return "dense"
+        blocks = getattr(model, "blocks", None)
+        if blocks is not None and int(settings.dense_layers) >= len(blocks):
+            # Sol keeps its leading layers dense; no layer is sparse-eligible.
+            return "dense"
+        image = ((x.shape[-2] + model.patch - 1) // model.patch) * (
+            (x.shape[-1] + model.patch - 1) // model.patch)
+        positive = context.shape[1] + image >= settings.min_tokens
+        if self.nag is None or not guided:
+            return "sol" if positive else "dense"
+        # A guided evaluation runs [negative text | image] as a second Sol
+        # attention context; Sol applies its token threshold to each context.
+        negative = self.nag.owner.negative_tokens + image >= settings.min_tokens
+        return combine_context_routes("sol" if positive else "dense", "sol" if negative else "dense")
+
+    @staticmethod
+    def sparse_kernel_supported(x, model):
+        """Whether Sol's sparse kernel can serve this device, batch and dtype."""
         # Krea2's native declared DiT compute dtype drives the route;
         # the latent dtype alone does not identify QKV precision.
         if x.device.type != "cuda" or x.shape[0] != 1:
-            return "dense"
+            return False
         dtype = getattr(model, "dtype", None)
         if dtype is torch.float16:
             from sol_h3 import krea2 as sol
             probe = getattr(sol, "fp16_backend_available", None)
-            if not callable(probe) or not probe(x.device):
-                return "dense"
-        elif dtype is not torch.bfloat16:
+            return callable(probe) and bool(probe(x.device))
+        return dtype is torch.bfloat16
+
+    def realized_route(self, before, after, model, guided=False, contexts=None):
+        return realized_route(self, before, after, model, guided, contexts)
+
+
+def combine_context_routes(positive, negative):
+    """Route name of a guided evaluation from its two context routes."""
+    if positive == negative:
+        return positive
+    return "mixed:positive" if positive == "sol" else "mixed:negative"
+
+
+def nag_context_counts(policy):
+    """NAG's per-context Sol sparse-call counters (CPU integers), or None."""
+    nag = getattr(policy, "nag", None)
+    stats = getattr(getattr(nag, "owner", None), "stats", None)
+    if stats is None:
+        return None
+    try:
+        return (int(stats.sol_positive_sparse), int(stats.sol_negative_sparse), int(stats.sol_unwitnessed))
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def realized_route(policy, before, after, model, guided=False, contexts=None):
+    """Route a witnessed Sol evaluation actually took (``before``/``after`` statuses).
+
+    An unguided evaluation (no NAG, or outside its window) keeps the
+    single-context rule: any sparse call means "sol". A guided evaluation is
+    classified per context from NAG's per-context sparse-call deltas
+    (``contexts`` = after minus before of ``nag_context_counts``): each
+    context must be entirely sparse (one call per eligible block) or entirely
+    dense. Anything else, including an aggregate that merely coincides with a
+    mixed route, or counters that do not add up, is "partial".
+    """
+    delta = after["sparse_calls"] - before["sparse_calls"]
+    if getattr(policy, "nag", None) is None or not guided:
+        return "sol" if delta > 0 else "dense"
+    if contexts is None:
+        return "partial"
+    positive, negative, unwitnessed = contexts
+    if unwitnessed or positive + negative != delta:
+        return "partial"
+    eligible = max(0, len(model.blocks) - int(before["settings"].dense_layers))
+
+    def context_route(calls):
+        if calls == 0:
             return "dense"
-        tokens = context.shape[1]
-        tokens += ((x.shape[-2] + model.patch - 1) // model.patch) * (
-            (x.shape[-1] + model.patch - 1) // model.patch)
-        if tokens < settings.min_tokens:
-            return "dense"
-        return "sol"
+        return "sol" if calls == eligible else None
+
+    routes = (context_route(positive), context_route(negative))
+    if None in routes:
+        return "partial"
+    return combine_context_routes(*routes)
 
 
 def _topology(model_options):
@@ -271,6 +401,7 @@ def _topology(model_options):
             "; replace=" + ",".join(sorted(replace_names)[:12]) +
             "; wrappers=" + ",".join(sorted(wrappers)[:16]) +
             "; sol_marker=" + str(SOL_KEY in trans) +
+            "; nag_marker=" + str(NAG_KEY in trans) +
             "; sol_owner=" + str(getattr(override, "_sol_krea2_owner", None) is not None) +
             "; model_wrapper=" + owner[:64])
 
@@ -323,13 +454,25 @@ def qualify(model_options):
     diffaid_patch, diffaid_wrapper, diffaid_window = None, None, None
     fn_wrapper = model_options.get("model_function_wrapper")
     patches = trans.get("patches", {}) or {}
-    if not isinstance(patches, dict) or set(patches) - {"attn1_patch", "attn1_output_patch"}:
+    if not isinstance(patches, dict) or set(patches) - {"attn1_patch", "attn1_output_patch", "post_input"}:
         return None, "external transformer patches or wrappers are active"
+    nag, nag_reason = _nag_contract(trans, patches)
+    if nag_reason:
+        return None, nag_reason
     mode_explorer = _mode_explorer_contract(entries, patches)
+    if nag is not None:
+        module = sys.modules.get(type(nag.owner).__module__)
+        verify_mode = getattr(module, "_verified_mode_explorer", None)
+        mode_present = patches.get("attn1_output_patch") or any(k == MODE_EXPLORER_KEY for _, k, _ in entries)
+        if (patches.get("attn1_patch") or fn_wrapper is not None
+                or any(k == DIFFAID_WRAPPER for _, k, _ in entries)
+                or (mode_present and (mode_explorer is None or not callable(verify_mode)
+                                      or not verify_mode(model_options)))):
+            return None, "Krea 2 NAG combined with Diff-Aid or unverified ModeExplorer attention modifications is not qualified"
     if (any(k == MODE_EXPLORER_KEY for _, k, _ in entries)
             or "attn1_output_patch" in patches) and mode_explorer is None:
         return None, "unverified ModeExplorer patch or wrapper ownership"
-    diffaid_patches = {k: v for k, v in patches.items() if k != "attn1_output_patch"}
+    diffaid_patches = {k: v for k, v in patches.items() if k not in ("attn1_output_patch", "post_input")}
     if mode_explorer is not None and (fn_wrapper is not None or diffaid_patches or
                                       any(k == DIFFAID_WRAPPER for _, k, _ in entries)):
         return None, "ModeExplorer and Diff-Aid combined attention modifications are not qualified"
@@ -411,7 +554,7 @@ def qualify(model_options):
         getattr(type(kj_preview).__call__, "__code__", None) if kj_preview is not None else None,
         frozen, diffaid_window,
         config if (diffaid_patch is not None or diffaid_wrapper is not None) else None,
-        mode_explorer,
+        mode_explorer, nag,
     ), None
 
 
@@ -446,6 +589,20 @@ def matches(policy, trans):
                 or mode.guidance_pending is not getattr(module, "guidance_pending", None)
                 or mode.feature_attempted is not getattr(module, "native_feature_attempted", None)):
             return False
+    if policy.nag is not None:
+        expected["post_input"] = [policy.nag.post_input]
+        if (trans.get(NAG_KEY) is not policy.nag.owner
+                or getattr(policy.nag.owner, "settings", None) is not policy.nag.settings
+                or getattr(policy.nag.owner, "negative", None) is not policy.nag.negative
+                or trans.get("optimized_attention_override") is not policy.nag.attention_override):
+            return False
+        if policy.mode_explorer is not None:
+            module = sys.modules.get(type(policy.nag.owner).__module__)
+            verify_mode = getattr(module, "_verified_mode_explorer", None)
+            if not callable(verify_mode) or not verify_mode({"transformer_options": trans}):
+                return False
+    elif trans.get(NAG_KEY) is not None:
+        return False
     if patches != expected:
         return False
     if policy.sol_override is not None and trans.get("optimized_attention_override") is not policy.sol_override:

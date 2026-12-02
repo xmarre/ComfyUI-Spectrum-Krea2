@@ -177,6 +177,58 @@ and checkpoint, including close-up detail at the last resolution stage.
 Scale-Locked Regenerate skips fully composition-locked high-resolution denoiser calls for its ten offered native solvers. The **separate Spectrum acceleration layer** supports Euler, DPM++ 2M, RES Multistep, Gradient Estimation, DEIS, iPNDM, iPNDM-V, **ER-SDE**, **SA-Solver**, and **SA-Solver PECE** when native source contracts match. A forecast replaces one denoised prediction; every solver retains its original numerical update and history, except that SA-Solver keeps forecasts out of its Adams history and replaces forecasts on stochastic inputs with an actual-anchor value (see docs/ARCHITECTURE.md). ER-SDE continues to inject native stochastic noise (or runs in its explicitly selected ODE mode). The native first-sigma flow correction is also applied to Spectrum history coordinates. ER-SDE accepts validated `max_stage`, `s_noise`, `noise_scaler` and `noise_sampler` options; unrecognized overrides and modified solver or sigma conversion source require native fallback. Scale-Locked's ER-SDE noise sampler couples per-step Gaussian increments across planner and target resolutions. All structural/CPU results are separate from real Krea 2 checkpoint quality and CUDA throughput, which require matched-seed evaluation.
 
 
+### Scale-Locked Krea 2 NAG
+
+The Scale-Locked Krea 2 sampler's Normalized Attention Guidance (NAG) installs
+a native `post_input` patch on each guided pass and arms an attention override
+only inside each guided model evaluation. Spectrum qualifies exactly that
+installation (Scale-Locked `krea2_nag`, API 1): the patch object, its owner,
+the frozen settings and the bound model are verified at sampler entry and on
+every model call. Production ModeExplorer is qualified when both providers
+implement the verified NAG composition contract ([ModeExplorer PR #2](https://github.com/xmarre/ComfyUI-ModeExplorer/pull/2)).
+Its generated-image feature edit, isolated references and ReDiverse-FT native linear hooks retain NAG; the
+existing guarded/full Spectrum policy remains in effect. The selected
+explicit attention override is pinned for the invocation. Other input
+patches, Diff-Aid, unqualified ModeExplorer modes, unknown attention
+overrides or NAG bound to another model fall back
+to native evaluation with the reason logged.
+
+Actual evaluations of a guided pass capture NAG-conditioned final-layer
+features, so forecasts extrapolate the guided model. A partial NAG sigma
+window changes the evaluated operator at its boundary. Spectrum queries the
+NAG regime of each evaluation before it serves a forecast or an SA-PECE
+solver-owned skip; at a boundary it discards retained history, starts a new
+dense-output regime and runs the real model, exactly as for a Diff-Aid gain
+change. The forecast-budget table above applies with "NAG window boundary" in
+place of "Diff-Aid gain change". Stage scope is fixed per sampler call, and
+each Scale-Locked pass starts a fresh Spectrum session.
+
+The console reports `Spectrum Krea 2: NAG-conditioned forecasting qualified`
+(or a `rejected` warning with its reason), and each summary carries a `nag`
+section: `qualified`, `status` (`active`, `native_only`, `disabled`,
+`rejected`), the configuration, `nag_actual` (guided evaluations witnessed
+from NAG's own execution counter), `nag_actual_expected` (from the sigma
+window), `nag_forecast` (feature forecasts from guided history),
+`nag_pece_solver_skip` (guided SA-PECE predicted phases owned by the solver)
+and `regime_resets`. If a guided evaluation did not run NAG, forecasting is
+disabled for the pass. The installation's private negative-conditioning
+snapshot is part of the verified identity.
+
+With Sol-Krea2, both NAG attention contexts of a guided evaluation are routed
+through Sol with their own `[text | image]` prefix, and Sol applies its token
+threshold to each. Spectrum predicts the route for the evaluation's actual
+guidance regime: outside the NAG window only the positive context is attended
+(`sol` or `dense`, as without NAG); inside it the route is `sol` (both
+contexts sparse), `mixed:positive` or `mixed:negative` (one context sparse,
+typically when the prompts differ in length near the threshold) or `dense`.
+The witnessed route of a guided evaluation comes from NAG's per-context Sol
+sparse-call counters: each context must be entirely sparse or entirely dense.
+Anything else is `partial` (for example a kernel fallback within the
+evaluation, even if the total count matches a mixed route); a partial
+evaluation never enters or seeds forecast history and starts a new regime at
+the next step. This is verified with Sol's real wrappers and an exact CPU
+stand-in for its kernel, not on GPU.
+
 ### ModeExplorer scheduling and traces
 
 Connect **MODEL → ModeExplorer → optional Sol-Krea2 → Spectrum → sampler**.
