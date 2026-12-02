@@ -445,3 +445,20 @@ def test_realized_route_uses_per_context_sparse_calls(providers, contexts, guide
     if contexts is not None and guided and delta:
         assert policy.realized_route(before, {**after, "sparse_calls": 10 + delta + 1}, model,
                                      guided, contexts) == "partial"
+
+
+@pytest.mark.parametrize("dense_layers, expected", [(13, "sol"), (14, "dense"), (20, "dense")])
+def test_route_prediction_is_dense_without_sparse_eligible_layers(providers, dense_layers, expected):
+    from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
+    providers.counters["actual_evaluations"] = 3
+    status = sys.modules["sol_h3.krea2"].spectrum_runtime_status(providers.override)
+    status["settings"].dense_layers = dense_layers
+    model = SimpleNamespace(dtype=torch.bfloat16, patch=2, blocks=[None] * 14)
+    context = torch.zeros(1, 200, 8)
+    try:
+        for policy, kwargs in ((QualifiedPatches(sol_override=providers.override), {}),
+                               (_nag_sol_policy(providers, 200), {"guided": True}),
+                               (_nag_sol_policy(providers, 200), {"guided": False})):
+            assert policy.phase(_X, context, None, model, **kwargs) == expected
+    finally:
+        status["settings"].dense_layers = 2

@@ -477,3 +477,56 @@ def test_partial_sol_execution_never_seeds_history_or_dense_anchors(native, nag,
     finally:
         CURRENT.reset(token)
     assert session.disabled_reason is None
+
+
+@pytest.mark.parametrize("partial_correction", [False, True])
+def test_partial_sol_pece_correction_cannot_seed_dense_output(native, nag, monkeypatch, partial_correction):
+    """A corrected anchor from partial Sol execution starts no usable regime.
+
+    Without the partial correction, the next solver-owned skip is served from
+    the existing anchors (control). With it, anchor_regime_start moves past the
+    corrected step, so SA dense output has no anchor at or before that step to
+    extrapolate from, and the next predicted phase runs the model.
+    """
+    import comfyui_spectrum_krea2.adapter as adapter
+    from comfyui_spectrum_krea2.qualified_patches import QualifiedPatches
+    model = tiny_model(native[0])
+    x, t, context = _inputs(model)
+    override, settings, counters = _simulated_sol(monkeypatch, 10)  # both contexts sparse
+    monkeypatch.setattr(QualifiedPatches, "sparse_kernel_supported", staticmethod(lambda x, model: True))
+    monkeypatch.setattr(adapter, 'matches', lambda policy, options: True)
+    binding, session = _session(model, x, Config(preset='turbo', warmup=2, tail=1, bootstrap=False))
+    owner = nag.Krea2NAG(nag.NAGSettings(full=True), inner=model, negative_tokens=4)
+    session.patch_policy = QualifiedPatches(sol_override=override, nag=NAGPolicy(
+        owner, owner.settings, owner.post_input, model, owner.negative))
+    token = CURRENT.set(session)
+    try:
+        with torch.no_grad():
+            for step in (0, 1):
+                session.active_step = step
+                _sol_call(model, binding, x, t, context, True, counters, settings)
+            assert session.attention_route == "sol" and session.anchor_regime_start == 0
+            # Native PECE correction of step 1.
+            session.active_step, session.correction_step = None, 1
+            _sol_call(model, binding, x, t, context, True, counters, settings, partial=partial_correction)
+            session.correction_step = None
+            actual = session.counts['actual']
+            # Solver-owned skip of the next predicted phase.
+            session.active_step, session.solver_skip, session.served_forecast = 2, True, False
+            _sol_call(model, binding, x, t, context, True, counters, settings)
+    finally:
+        session.solver_skip = False
+        CURRENT.reset(token)
+    assert session.disabled_reason is None
+    if partial_correction:
+        assert session.reasons['partial Sol execution excluded from forecast anchors'] == 1
+        # No anchor at or before the corrected step may define dense output.
+        assert session.anchor_regime_start == 2
+        # The next necessary actual evaluation happens instead of a skip.
+        assert not session.served_forecast and session.counts['pece_solver_skip'] == 0
+        assert session.counts['actual'] == actual + 1
+        assert session.attention_route == "sol"
+    else:
+        assert session.anchor_regime_start == 0
+        assert session.served_forecast and session.counts['pece_solver_skip'] == 1
+        assert session.counts['actual'] == actual

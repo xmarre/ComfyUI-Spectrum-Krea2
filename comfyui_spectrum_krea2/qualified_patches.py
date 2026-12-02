@@ -279,6 +279,10 @@ class QualifiedPatches:
             return "dense"
         if not self.sparse_kernel_supported(x, model):
             return "dense"
+        blocks = getattr(model, "blocks", None)
+        if blocks is not None and int(settings.dense_layers) >= len(blocks):
+            # Sol keeps its leading layers dense; no layer is sparse-eligible.
+            return "dense"
         image = ((x.shape[-2] + model.patch - 1) // model.patch) * (
             (x.shape[-1] + model.patch - 1) // model.patch)
         positive = context.shape[1] + image >= settings.min_tokens
