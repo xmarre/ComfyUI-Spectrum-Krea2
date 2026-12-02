@@ -530,3 +530,18 @@ def test_partial_sol_pece_correction_cannot_seed_dense_output(native, nag, monke
         assert session.anchor_regime_start == 0
         assert session.served_forecast and session.counts['pece_solver_skip'] == 1
         assert session.counts['actual'] == actual
+
+
+def test_nag_explicit_attention_override_is_pinned(nag):
+    owner = nag.Krea2NAG(nag.NAGSettings())
+    override = lambda fn, *args, **kwargs: fn(*args, **kwargs)
+    other = lambda fn, *args, **kwargs: fn(*args, **kwargs)
+    nag.attention_override_supported = lambda selected: selected is override
+    options = _options(owner, optimized_attention_override=override)
+    policy, reason = qualify(options)
+    assert reason is None and policy.nag.attention_override is override
+    assert matches(policy, options["transformer_options"])
+    assert not matches(policy, {**options["transformer_options"], "optimized_attention_override": other})
+    assert not matches(policy, {**options["transformer_options"], "optimized_attention_override": None})
+    policy, reason = qualify(_options(owner, optimized_attention_override=other))
+    assert policy is None and "unverified Krea 2 NAG attention override" in reason

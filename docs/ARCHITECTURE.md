@@ -217,7 +217,9 @@ own `_PostInput`. `matches` re-checks owner, settings object and patch identity
 for every model call; `call_contract` also requires the owner's bound model to
 be the session model. Because the override is armed inside the model forward
 after these checks, it never appears in the options Spectrum validates, and a
-static Sol-Krea2 override remains the qualified attention owner.
+static Sol-Krea2 override remains the qualified attention owner. Explicit core PyTorch/Comfy Kitchen INT8 and KJ Sage dispatchers are admitted only through the NAG provider's identity check, and their identity is pinned by `matches`.
+
+Production ModeExplorer is admitted only through the mutual composition contract: its output hook reads the actual generated-image slice after NAG, and auxiliary evaluations run the same guided operator with separate NAG and Sol counters and no Spectrum session. This prevents auxiliary evaluations from being counted as main denoiser witnesses. Research captures, projection guidance and Diff-Aid remain excluded.
 
 NAG has two operator regimes per pass: guided and unguided. With a full sigma
 window the regime is constant and needs no per-call query. With a partial

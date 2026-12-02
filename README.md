@@ -184,8 +184,13 @@ a native `post_input` patch on each guided pass and arms an attention override
 only inside each guided model evaluation. Spectrum qualifies exactly that
 installation (Scale-Locked `krea2_nag`, API 1): the patch object, its owner,
 the frozen settings and the bound model are verified at sampler entry and on
-every model call. Any other input patch, NAG combined with ModeExplorer,
-Diff-Aid or other attention patches, or NAG bound to another model falls back
+every model call. Production ModeExplorer is qualified when both providers
+implement the verified NAG composition contract ([ModeExplorer PR #3](https://github.com/xmarre/ComfyUI-ModeExplorer/pull/3)).
+Its generated-image feature edit and isolated references retain NAG; the
+existing guarded/full Spectrum policy remains in effect. The selected
+explicit attention override is pinned for the invocation. Other input
+patches, Diff-Aid, unqualified ModeExplorer modes, unknown attention
+overrides or NAG bound to another model fall back
 to native evaluation with the reason logged.
 
 Actual evaluations of a guided pass capture NAG-conditioned final-layer
