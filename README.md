@@ -260,3 +260,8 @@ Use the companion [ModeExplorer PR #1](https://github.com/xmarre/ComfyUI-ModeExp
 for the paired overlay and example graphs. Scale-Locked's stage-specific
 guards and solver updates retain their existing behavior. Full-checkpoint GPU
 performance and image quality require separate measurements.
+
+For experimental ASAG Spark partitions, predictor and SA-PECE anchors require
+an invocation-local realized per-block route map matching the preflight plan.
+Mixed native/sparse calls that lack a native kernel witness are not forecast on
+CUDA. CUDA graph capture is also outside the grouped Spark forecast contract.

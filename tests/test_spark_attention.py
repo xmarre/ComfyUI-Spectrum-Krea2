@@ -121,12 +121,13 @@ def test_partition_phase_requires_a_matching_native_witness():
     )
 
     class Owner:
-        state = (4, (False, False, False), 0, 0)
+        state = (4, ("dense", "dense", "dense"), 0, 0, ("dense", "dense", "dense"))
 
         def spark_partition_phase(self, options, image_tokens, device, dtype):
             assert image_tokens == 12
             assert dtype is torch.float32 and device.type == "cpu"
-            return (False, options["eligible"], options["eligible"])
+            route = "spark" if options["eligible"] else "dense"
+            return ("native", route, route)
 
         def spark_partition_witness(self):
             return self.state
@@ -143,9 +144,14 @@ def test_partition_phase_requires_a_matching_native_witness():
     assert predicted_phase(policy, latent, context, None, model, False) == "spark-window"
     before = spark_partition_witness(policy, phase)
     assert not spark_partition_matches(policy, phase, before)
-    owner.state = (5, phase[2], 2, 2)
+    owner.state = (5, phase[2], 2, 2, phase[2])
     assert spark_partition_matches(policy, phase, before)
-    owner.state = (5, phase[2], 2, 1)
+    owner.state = (5, phase[2], 2, 1, ("native", "spark", "dense"))
     assert not spark_partition_matches(policy, phase, before)
-    owner.state = (5, dense[2], 0, 0)
+    # Equal counts cannot hide a missing, duplicated, or rerouted block.
+    owner.state = (5, phase[2], 2, 2, ("spark", "native", "spark"))
+    assert not spark_partition_matches(policy, phase, before)
+    owner.state = (5, phase[2], 2, 2, ("native", "duplicate", "spark"))
+    assert not spark_partition_matches(policy, phase, before)
+    owner.state = (5, dense[2], 0, 0, dense[2])
     assert not spark_partition_matches(policy, phase, before)

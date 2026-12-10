@@ -118,6 +118,13 @@ def nag_guided(policy, options):
 def predicted_phase(policy, x, context, refs, inner, guided, options=None):
     """Route prediction for the evaluation's actual guidance regime."""
     spark = getattr(policy, "spark", None)
+    # A CUDA graph cannot run the grouping planner (eigh synchronizes).
+    # Never forecast across a capture boundary on the basis of an old anchor.
+    if spark is not None and x is not None and x.device.type == "cuda":
+        import torch
+        with torch.cuda.device(x.device):
+            if torch.cuda.is_current_stream_capturing():
+                return None
     base = spark.phase(options or {}) if spark is not None else "native"
     nag = getattr(policy, "nag", None)
     if guided and base is not None and nag is not None:
@@ -130,6 +137,15 @@ def predicted_phase(policy, x, context, refs, inner, guided, options=None):
             except RuntimeError:
                 return None
             if mask is not None:
+                # The experimental execution needs the per-block witness
+                # contract; older companion versions cannot establish it.
+                if any(route not in ("native", "dense", "spark") for route in mask):
+                    return None
+                # A non-partitioned native Spark call has no dispatch witness.
+                # If it could be sparse, do not forecast on a mixed route.
+                if (spark is not None and base == "spark-window" and x.device.type == "cuda"
+                        and "native" in mask):
+                    return None
                 return ("asag-spark-partitions", base, mask)
     if spark is not None:
         return base
@@ -147,9 +163,12 @@ def spark_partition_witness(policy, phase):
 def spark_partition_matches(policy, phase, before):
     if before is None:
         return True
-    evaluations, plan, expected, actual = spark_partition_witness(policy, phase)
-    return (evaluations == before[0] + 1 and plan == phase[2]
-            and expected - before[2] == actual - before[3])
+    after = spark_partition_witness(policy, phase)
+    if len(before) != 5 or len(after) != 5:
+        return False
+    evaluations, plan, expected, actual, realized = after
+    return (evaluations == before[0] + 1 and plan == phase[2] and realized == plan
+            and expected - before[2] == actual - before[3] == plan.count("spark"))
 
 
 def context_deltas(before, after):

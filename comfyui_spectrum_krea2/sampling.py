@@ -194,6 +194,13 @@ class Binding:
 
     def sampler(self, executor, model_wrap, sigmas, extra_args, callback, noise,
                 latent_image=None, denoise_mask=None, disable_pbar=False):
+        # CFGGuider provides a private options clone at this boundary. Restore
+        # only a verified Spark reinstaller over a later dense selector.
+        from .spark_attention import rebind_sampling_options, _dense_override
+
+        if isinstance(extra_args, dict) and isinstance(extra_args.get("model_options"), dict):
+            rebind_sampling_options(getattr(model_wrap, "model_patcher", None),
+                                    extra_args["model_options"], _dense_override)
         if self.config.debug:
             try:
                 signature = str(inspect.signature(executor.original))
