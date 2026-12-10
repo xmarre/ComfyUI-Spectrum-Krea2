@@ -110,3 +110,42 @@ def test_forecast_spark_window_and_identity(provider):
     assert matches(policy, trans)
     patch.spark_attn = False
     assert qualify({"transformer_options": trans})[0] is None
+
+
+def test_partition_phase_requires_a_matching_native_witness():
+    from types import SimpleNamespace
+    import torch
+
+    from comfyui_spectrum_krea2.adapter import (
+        predicted_phase, spark_partition_matches, spark_partition_witness,
+    )
+
+    class Owner:
+        state = (4, (False, False, False), 0, 0)
+
+        def spark_partition_phase(self, options, image_tokens, device, dtype):
+            assert image_tokens == 12
+            assert dtype is torch.float32 and device.type == "cpu"
+            return (False, options["eligible"], options["eligible"])
+
+        def spark_partition_witness(self):
+            return self.state
+
+    owner = Owner()
+    policy = SimpleNamespace(nag=SimpleNamespace(owner=owner),
+                             spark=SimpleNamespace(phase=lambda _: "spark-window"))
+    latent = torch.empty(1, 16, 5, 7)
+    context = torch.empty(1, 4, 8)
+    model = SimpleNamespace(patch=2)
+    phase = predicted_phase(policy, latent, context, None, model, True, {"eligible": True})
+    dense = predicted_phase(policy, latent, context, None, model, True, {"eligible": False})
+    assert phase != dense
+    assert predicted_phase(policy, latent, context, None, model, False) == "spark-window"
+    before = spark_partition_witness(policy, phase)
+    assert not spark_partition_matches(policy, phase, before)
+    owner.state = (5, phase[2], 2, 2)
+    assert spark_partition_matches(policy, phase, before)
+    owner.state = (5, phase[2], 2, 1)
+    assert not spark_partition_matches(policy, phase, before)
+    owner.state = (5, dense[2], 0, 0)
+    assert not spark_partition_matches(policy, phase, before)

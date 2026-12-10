@@ -71,6 +71,14 @@ A partial or ramped Diff-Aid sigma window changes the patched model during sampl
 
 Spark-Attn (standalone or core Model Sparse Attention, Spark method) is supported on native Krea 2's generic full-QKV route with a verified dense fallback. Spectrum separates history inside and outside the Spark sigma window, including SA-PECE corrections and skips. The window label does not certify that the sparse CUDA kernel ran; Spark retains its own shape, device, block and token eligibility checks. Other block-sparse methods and nested sparse overrides are not qualified for forecasting.
 
+With Scale-Locked ASAG `partitioned_spark`, Spectrum also tracks the
+per-block image-partition eligibility plan. It compares the planned and
+dispatched sparse calls of every actual predictor and PECE corrector
+evaluation. A mismatch excludes the evaluation from forecast anchors and
+disables forecasting for that run. Ordinary changes in the selected key
+blocks belong to the same numerical operator. Device eligibility for the
+generic, unguided Spark override remains the provider's responsibility.
+
 Spectrum does not extrapolate from anchors collected under a different attention backend. With Sol-Krea2's default `dense_evaluations=1`, the initial dense-to-sparse switch invalidates the first captured feature and may cost forecasts. To **align the two actual warmup steps** without an attention-route transition, explicitly set Sol-Krea2 `dense_evaluations=0`, retain Spectrum `warmup=2` and `bootstrap=false`, and leave Sol `dense_layers=2` and `extra_tokens=256` for initial quality tests. Spectrum still executes both initial denoiser evaluations; the first is now sparse rather than fully dense. This may alter initial image composition, so use a matched-seed dense comparison before accepting the change.
 
 There is no mathematically exact, zero-cost conversion from one dense feature anchor to a sparse feature anchor: the dense and sparse operators produce different features, and a later sparse feature alone cannot reconstruct the former at the same timestep. Do not fabricate anchors or disable attention-route segregation. The *separate* distance-extrapolation guard is user-configurable; changing it permits farther feature predictions within the same numerical backend but may cause image artifacts. If sparse-from-start causes visible artifacts, restore Sol `dense_evaluations=1` and retain the safe transition. Actual forecast counts also depend on the sigma schedule, remaining token budget, and feature-history conditions.

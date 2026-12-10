@@ -118,11 +118,38 @@ def nag_guided(policy, options):
 def predicted_phase(policy, x, context, refs, inner, guided, options=None):
     """Route prediction for the evaluation's actual guidance regime."""
     spark = getattr(policy, "spark", None)
+    base = spark.phase(options or {}) if spark is not None else "native"
+    nag = getattr(policy, "nag", None)
+    if guided and base is not None and nag is not None:
+        partition_phase = getattr(nag.owner, "spark_partition_phase", None)
+        if callable(partition_phase):
+            h, w = x.shape[-2:]
+            tokens = ((h + inner.patch - 1) // inner.patch) * ((w + inner.patch - 1) // inner.patch)
+            try:
+                mask = partition_phase(options or {}, tokens, x.device, context.dtype)
+            except RuntimeError:
+                return None
+            if mask is not None:
+                return ("asag-spark-partitions", base, mask)
     if spark is not None:
-        return spark.phase(options or {})
-    if getattr(policy, "nag", None) is None:
+        return base
+    if nag is None:
         return policy.phase(x, context, refs, inner)
     return policy.phase(x, context, refs, inner, guided=guided)
+
+
+def spark_partition_witness(policy, phase):
+    if not isinstance(phase, tuple) or phase[0] != "asag-spark-partitions":
+        return None
+    return policy.nag.owner.spark_partition_witness()
+
+
+def spark_partition_matches(policy, phase, before):
+    if before is None:
+        return True
+    evaluations, plan, expected, actual = spark_partition_witness(policy, phase)
+    return (evaluations == before[0] + 1 and plan == phase[2]
+            and expected - before[2] == actual - before[3])
 
 
 def context_deltas(before, after):
@@ -311,7 +338,10 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
         except RuntimeError as exc:
             session.disable("NAG regime unavailable: " + str(exc))
             return native()
-        if getattr(session.patch_policy, "spark", None) is not None:
+        correction_nag = getattr(session.patch_policy, "nag", None)
+        if (getattr(session.patch_policy, "spark", None) is not None
+                or getattr(getattr(getattr(correction_nag, "owner", None), "asag", None),
+                           "execution", None) == "partitioned_spark"):
             if not matches(session.patch_policy, options):
                 session.disable("Spark-Attn dispatcher changed during correction")
                 return native()
@@ -323,7 +353,12 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
             correction_phase = "native"
         before_sol = session.patch_policy.sol_status()
         before_contexts = nag_context_counts(session.patch_policy)
+        before_spark = spark_partition_witness(session.patch_policy, correction_phase)
         output = native()
+        if not spark_partition_matches(session.patch_policy, correction_phase, before_spark):
+            session.anchor_regime_start = max(session.anchor_regime_start, session.correction_step + 1)
+            session.disable("ASAG Spark partition execution differed from the predicted correction route")
+            return output
         after_sol = session.patch_policy.sol_status()
         if before_sol is None:
             realized = correction_phase
@@ -449,6 +484,7 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
 
     before_sol = policy.sol_status() if policy is not None else None
     before_contexts = nag_context_counts(policy)
+    before_spark = spark_partition_witness(policy, phase)
     token = CAPTURE.set(capture_id)
     handle = None
     try:
@@ -459,6 +495,11 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
             handle.remove()
         CAPTURE.reset(token)
     stream.last_step = step
+    if not spark_partition_matches(policy, phase, before_spark):
+        stream.history.clear()
+        session.anchor_regime_start = max(session.anchor_regime_start, step + 1)
+        session.disable("ASAG Spark partition execution differed from the predicted route")
+        return output
     if before_sol is not None:
         after_sol = policy.sol_status()
         if (after_sol is None or
