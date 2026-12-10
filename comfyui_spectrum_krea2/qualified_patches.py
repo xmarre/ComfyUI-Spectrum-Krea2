@@ -12,6 +12,8 @@ import sys
 
 import torch
 
+from .spark_attention import spark_policy, sparse_provider, SparkPolicy
+
 CONTRACT_REVISION = "qualified-krea2-v5"
 SOL_KEY = "sol_krea2_sparse_attention_v1"
 MODE_EXPLORER_KEY = "mode_explorer_krea2"
@@ -254,6 +256,7 @@ class QualifiedPatches:
     diffaid_config: object = None
     mode_explorer: ModeExplorerPolicy | None = None
     nag: NAGPolicy | None = None
+    spark: SparkPolicy | None = None
 
     def diffaid_regime(self, options, x):
         """Diff-Aid gain of the NEXT evaluation; None while it cannot change."""
@@ -428,8 +431,13 @@ def qualify(model_options):
     if trans.get("patches_replace"):
         return None, "external transformer patches or wrappers are active"
 
+    spark, spark_reason = spark_policy(trans)
+    if spark_reason:
+        return None, spark_reason
     sol_override = None
     sol_mark = trans.get(SOL_KEY)
+    if spark is not None and sol_mark is not None:
+        return None, "Spark-Attn and Sol-Krea2 cannot share an attention dispatcher"
     sol_owner = None
     if sol_mark is None and getattr(trans.get("optimized_attention_override"), "_sol_krea2_owner", None) is not None:
         return None, "unverified Sol-Krea2 attention ownership"
@@ -554,13 +562,15 @@ def qualify(model_options):
         getattr(type(kj_preview).__call__, "__code__", None) if kj_preview is not None else None,
         frozen, diffaid_window,
         config if (diffaid_patch is not None or diffaid_wrapper is not None) else None,
-        mode_explorer, nag,
+        mode_explorer, nag, spark,
     ), None
 
 
 def matches(policy, trans):
     """Verify active invocation retained the audited patch identity."""
     if policy is None:
+        if sparse_provider(trans.get("optimized_attention_override")) is not None:
+            return False
         wrappers = _wrappers(trans)
         if wrappers is None:
             return False
@@ -570,6 +580,11 @@ def matches(policy, trans):
             return False
         return not (trans.get("patches") or trans.get("patches_replace") or
                     any(v for kind, key, v in entries if key != SPECTRUM_KEY))
+    if policy.spark is not None:
+        if not policy.spark.matches(trans):
+            return False
+    elif sparse_provider(trans.get("optimized_attention_override")) is not None:
+        return False
     if trans.get("patches_replace"):
         return False
     patches = trans.get("patches", {}) or {}

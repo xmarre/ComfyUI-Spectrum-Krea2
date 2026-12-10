@@ -115,8 +115,11 @@ def nag_guided(policy, options):
     return nag is not None and nag.regime(options) is not False
 
 
-def predicted_phase(policy, x, context, refs, inner, guided):
+def predicted_phase(policy, x, context, refs, inner, guided, options=None):
     """Route prediction for the evaluation's actual guidance regime."""
+    spark = getattr(policy, "spark", None)
+    if spark is not None:
+        return spark.phase(options or {})
     if getattr(policy, "nag", None) is None:
         return policy.phase(x, context, refs, inner)
     return policy.phase(x, context, refs, inner, guided=guided)
@@ -242,9 +245,9 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
             except RuntimeError as exc:
                 reason = "NAG regime unavailable: " + str(exc)
             else:
-                skip_phase = predicted_phase(session.patch_policy, x, context, ref_latents, inner, skip_guided)
+                skip_phase = predicted_phase(session.patch_policy, x, context, ref_latents, inner, skip_guided, options)
                 if skip_phase is None:
-                    reason = "qualified Sol-Krea2 sampling scope was lost"
+                    reason = "qualified attention route was unavailable"
         regime_changed = False
         transition = "Diff-Aid sigma-window transition"
         if reason is None:
@@ -308,12 +311,22 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
         except RuntimeError as exc:
             session.disable("NAG regime unavailable: " + str(exc))
             return native()
+        if getattr(session.patch_policy, "spark", None) is not None:
+            if not matches(session.patch_policy, options):
+                session.disable("Spark-Attn dispatcher changed during correction")
+                return native()
+            correction_phase = predicted_phase(session.patch_policy, x, context, ref_latents, inner, correction_guided, options)
+            if correction_phase is None:
+                session.disable("Spark-Attn sigma window unavailable during correction")
+                return native()
+        else:
+            correction_phase = "native"
         before_sol = session.patch_policy.sol_status()
         before_contexts = nag_context_counts(session.patch_policy)
         output = native()
         after_sol = session.patch_policy.sol_status()
         if before_sol is None:
-            realized = "native"
+            realized = correction_phase
         elif (after_sol is None or
                 after_sol["actual_evaluations"] != before_sol["actual_evaluations"] + 1):
             session.disable("Sol-Krea2 native execution was not witnessed")
@@ -337,7 +350,10 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
     if session.weight_owner.current_weight_patches_uuid != session.weight_identity:
         reason = "active weight patches changed"
     if reason:
-        session.reason(reason)
+        if getattr(session.patch_policy, "spark", None) is not None:
+            session.disable(reason)
+        else:
+            session.reason(reason)
         session.streams.clear()
         return native()
     key = stream_key(x, context, ref_latents, options, kwargs, inner)
@@ -351,9 +367,9 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
     except RuntimeError as exc:
         session.disable("NAG regime unavailable: " + str(exc))
         return native()
-    phase = predicted_phase(policy, x, context, ref_latents, inner, guided) if policy is not None else "native"
+    phase = predicted_phase(policy, x, context, ref_latents, inner, guided, options) if policy is not None else "native"
     if phase is None:
-        session.disable("qualified Sol-Krea2 sampling scope was lost")
+        session.disable("qualified attention route was unavailable")
         return native()
     planned_transition = stream.route is not None and stream.route != phase
     if planned_transition:
@@ -453,7 +469,7 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
         realized = realized_route(policy, before_sol, after_sol, inner, guided,
                                   context_deltas(before_contexts, nag_context_counts(policy)))
     else:
-        realized = "native"
+        realized = phase
     if realized == "partial":
         # Incomplete or unexpected sparse execution matches no route. It must
         # neither enter nor seed forecast history, nor anchor SA dense output;
