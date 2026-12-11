@@ -14,7 +14,7 @@ import sys
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from comfyui_spectrum_krea2.compat import source_digest
 from comfyui_spectrum_krea2.contracts import CONTRACTS
-from comfyui_spectrum_krea2.variants import PREFETCH, PROJECTIONS, RELEASES
+from comfyui_spectrum_krea2.variants import GATED_PROJECTIONS, PREFETCH, PROJECTIONS, RELEASES
 
 REQUESTS={
     'comfy/ldm/krea2/model.py':{
@@ -61,17 +61,24 @@ def collect(root):
     return contracts
 
 
-def projection_helpers(root):
+def projection_helpers(root, gated=False):
     helpers = {}
-    for filename, names in (("ldm/krea2/model.py", ("_project_group", "_range")),
-                            ("ops.py", ("shared_int8_input",))):
+    model_helpers = ("_project_group", "_range")
+    linear_helpers = ("shared_int8_input",)
+    if gated:
+        model_helpers += ("_prepare_gate", "_gate_result", "_report_gate", "_forward_native")
+        linear_helpers += ("gated_int8_input", "_resident_int8_modules")
+    for filename, names in (("ldm/krea2/model.py", model_helpers), ("ops.py", linear_helpers)):
         source = (root / "comfy" / filename).read_text()
         lines = source.splitlines(keepends=True)
         for node in ast.walk(ast.parse(source)):
             if isinstance(node, ast.FunctionDef) and node.name in names:
                 first = min([node.lineno] + [n.lineno for n in node.decorator_list]) - 1
                 code = textwrap.dedent("".join(lines[first:node.end_lineno]))
-                key = ("linear." if filename == "ops.py" else "native.") + node.name
+                prefix = "linear." if filename == "ops.py" else "native."
+                if node.name == "_forward_native":
+                    prefix = "model."
+                key = prefix + node.name
                 if key in helpers:
                     raise SystemExit(f"Ambiguous projection helper {key}")
                 helpers[key] = source_digest(code)
@@ -94,7 +101,10 @@ def main():
         if found.get("model.forward") == PREFETCH["model.forward"]:
             expected.update(PREFETCH)
         expected.update({k:v for k,v in RELEASES.items() if found.get(k) == v})
-        if found.get("Attention.forward") == PROJECTIONS["Attention.forward"]:
+        if found.get("Attention.forward") == GATED_PROJECTIONS["Attention.forward"]:
+            found.update(projection_helpers(args.comfy_root, gated=True))
+            expected.update(GATED_PROJECTIONS)
+        elif found.get("Attention.forward") == PROJECTIONS["Attention.forward"]:
             found.update(projection_helpers(args.comfy_root))
             expected.update(PROJECTIONS)
         changed=sorted(k for k in set(found)|set(expected) if found.get(k)!=expected.get(k))

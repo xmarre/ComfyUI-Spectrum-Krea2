@@ -1356,3 +1356,14 @@ def test_changed_projection_helper_rejects_model(native, monkeypatch):
     assert model_contract(model)
     monkeypatch.setattr(native[0], "_project_group", lambda *args: NotImplemented, raising=False)
     assert not model_contract(model)
+
+
+@pytest.mark.parametrize("helper", ["_prepare_gate", "_forward_native"])
+def test_changed_gated_projection_contract_rejects_model(native, monkeypatch, helper):
+    if not hasattr(native[0], "_prepare_gate"):
+        pytest.skip("native source uses the standard projection contract")
+    model = tiny_model(native[0])
+    assert model_contract(model)
+    owner = type(model) if helper == "_forward_native" else native[0]
+    monkeypatch.setattr(owner, helper, lambda *args: NotImplemented)
+    assert not model_contract(model)

@@ -22,3 +22,17 @@ PROJECTIONS = {'Attention.forward': '41def6b619d788c034d8457890cf9d3d984eadb99cf
  'linear.shared_int8_input': 'ecc9b622c1eb984b6a5447d4719a8c087f5e2cafca86621cdfb93f99c2a103f1',
  'native._project_group': 'bfe5cfd795c6668969a788900101fa073f4ac846273d5302ed3512731929be64',
  'native._range': 'd2460e3734dd0622853612251ee4523a20fb8d00515df41775a9396e7c2c8da7'}
+
+# Native separate-input ConvRot gates and the profiled forward entry.
+GATED_PROJECTIONS = {'Attention.forward': '0217f102f0ad6662799a6e42a5cb64500e509e81aa64515288e030a48cd5bb8b',
+ 'SwiGLU.forward': 'd6e25ad5064c78f2c1778b7fe91e6a64fde9e529ed77311cb3f4d1d26196012c',
+ 'linear._resident_int8_modules': 'e4a9d54b9f6b108445f2d52a1485cc8dda58d622c6fcd5fcef7254a40a434d75',
+ 'linear.gated_int8_input': 'ba514f77fbc00ba241e7efb86d94251fcf2b34c1b4c1ba06801cf3e673f99efe',
+ 'linear.shared_int8_input': '0690eba03359ebe91476271ed0eed13e273afcf5d391fca81a5f1d05af848a5f',
+ 'model._forward': '5c1a5523272444540d0a06c33ca556a0389c853f57f12612142e7221ff00d6c7',
+ 'model._forward_native': 'ab84ab2ab56ad5b33d467b57829a9e5ba232443df179ef4683243439dabe9616',
+ 'native._gate_result': 'f09b7545147a4d42cdbc4dd17c9e2a1f2a1d3252c167fa79f2e462e8eff3df09',
+ 'native._prepare_gate': '7a8003df8927e76daafd14ba69209d688dfe51b433960b2a7ed0926abc9752ae',
+ 'native._project_group': 'bfe5cfd795c6668969a788900101fa073f4ac846273d5302ed3512731929be64',
+ 'native._range': 'd2460e3734dd0622853612251ee4523a20fb8d00515df41775a9396e7c2c8da7',
+ 'native._report_gate': '0c5abecdcc1389a1d4cbb76138cf31a78ddbe9c2dc61065a143b9d9c3212b3b5'}

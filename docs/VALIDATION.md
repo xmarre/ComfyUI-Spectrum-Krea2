@@ -62,3 +62,8 @@ An independently supplied matched-seed Krea 2 Turbo ER-SDE pair, 3920 × 5888 pi
 The Spectrum execution report records 14 planner steps (**9 actual, 5 forecasts**) and 4 high-resolution steps (**4 actual, no forecasts**). The conservative 0.50 history-span guard rejected two planner forecasts and the only eligible high-resolution forecast. Full prompt durations were **114.88 s (Spectrum)** and **112.35 s (native)**. Warmed model/LoRA/text-encoder cache states differed between the two runs, so these totals do **not** demonstrate an end-to-end speedup. Approximate sampler progress durations were 16 vs 20 seconds for the planner, and 78 vs 82 seconds for high resolution; these single observations lack GPU synchronization and controlled warmup. The pair used ER-SDE, not SA-Solver PECE, so it gives no basis to change the default PECE policy from `off` to an accelerated option.
 
 These observations establish a useful single-case composition comparison. They do not verify reliable identity preservation, prompt adherence, CUDA numerical fidelity or acceleration over multiple seeds and workloads.
+
+The native Krea 2 source audit also recognizes the ConvRot gated-projection
+variant. Its contract covers the native forward entry, the inspected gate
+helpers and the mixed-precision dispatch guards. Forecast eligibility still
+requires the existing model, sampler and patch contracts.
