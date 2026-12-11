@@ -7,6 +7,7 @@ Model management, attention dispatch and the top-level CFG owner are CPU test
 substitutes. This verifies integration contracts, not real checkpoint quality.
 """
 import ast
+from contextlib import nullcontext
 import importlib
 import math
 import pathlib
@@ -50,6 +51,12 @@ def load(root):
     module('comfy.model_management', cast_to=lambda x, **kw: x.to(**kw),
            supports_fp64=lambda _: True, in_training=True)
     module('comfy.quant_ops')
+    module('comfy.ops', MixedPrecisionOp=type("MixedPrecisionOp", (), {}))
+    module('comfy.cli_args', args=types.SimpleNamespace(fast=set()),
+           PerformanceFeature=types.SimpleNamespace(DiffusionGraphs="diffusion_graphs"))
+    module('comfy.model_prefetch', malloc_graph_scope=lambda device: nullcontext(),
+           pause_malloc_graph=nullcontext, make_prefetch_queue=lambda *args: None,
+           prefetch_queue_pop=lambda *a, core=None, **kw: core() if core else None)
     module('comfy.model_sampling', CONST=type('CONST', (), {}))
     module('comfy.rmsnorm', rms_norm=torch.nn.functional.rms_norm)
     module('comfy.utils')

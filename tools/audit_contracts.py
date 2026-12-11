@@ -8,11 +8,13 @@ native integration tests before recording a new audited revision.
 import argparse
 import ast
 import pathlib
+import textwrap
 import subprocess
 import sys
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from comfyui_spectrum_krea2.compat import source_digest
 from comfyui_spectrum_krea2.contracts import CONTRACTS
+from comfyui_spectrum_krea2.variants import PREFETCH, PROJECTIONS, RELEASES
 
 REQUESTS={
     'comfy/ldm/krea2/model.py':{
@@ -59,6 +61,23 @@ def collect(root):
     return contracts
 
 
+def projection_helpers(root):
+    helpers = {}
+    for filename, names in (("ldm/krea2/model.py", ("_project_group", "_range")),
+                            ("ops.py", ("shared_int8_input",))):
+        source = (root / "comfy" / filename).read_text()
+        lines = source.splitlines(keepends=True)
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.FunctionDef) and node.name in names:
+                first = min([node.lineno] + [n.lineno for n in node.decorator_list]) - 1
+                code = textwrap.dedent("".join(lines[first:node.end_lineno]))
+                key = ("linear." if filename == "ops.py" else "native.") + node.name
+                if key in helpers:
+                    raise SystemExit(f"Ambiguous projection helper {key}")
+                helpers[key] = source_digest(code)
+    return helpers
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--comfy-root',type=pathlib.Path,required=True)
@@ -71,9 +90,16 @@ def main():
         import pprint
         path.write_text('# SPDX-License-Identifier: GPL-3.0-or-later\n# Canonical AST SHA-256 contracts: ComfyUI '+revision+'\nCONTRACTS = '+pprint.pformat(found,sort_dicts=True)+'\n')
     else:
-        changed=sorted(k for k in set(found)|set(CONTRACTS) if found.get(k)!=CONTRACTS.get(k))
+        expected = dict(CONTRACTS)
+        if found.get("model.forward") == PREFETCH["model.forward"]:
+            expected.update(PREFETCH)
+        expected.update({k:v for k,v in RELEASES.items() if found.get(k) == v})
+        if found.get("Attention.forward") == PROJECTIONS["Attention.forward"]:
+            found.update(projection_helpers(args.comfy_root))
+            expected.update(PROJECTIONS)
+        changed=sorted(k for k in set(found)|set(expected) if found.get(k)!=expected.get(k))
         if changed:
-            details = '; '.join(f"{key}: expected {CONTRACTS.get(key)!r}, audited {found.get(key)!r}" for key in changed)
+            details = '; '.join(f"{key}: expected {expected.get(key)!r}, audited {found.get(key)!r}" for key in changed)
             raise SystemExit('Native source contracts differ: ' + details)
         print(f'{len(found)} native source contracts match')
 

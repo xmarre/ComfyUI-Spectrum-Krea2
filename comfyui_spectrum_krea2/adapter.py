@@ -17,6 +17,9 @@ CAPTURE = contextvars.ContextVar("spectrum_krea2_capture", default=None)
 def call_contract(session, inner, x, context, ref_latents, options, kwargs):
     if inner is not session.model or not native_model(inner):
         return "model identity changed"
+    if (getattr(inner, "diffusion_graphs", False) and not options.get("patches")
+            and "optimized_attention_override" not in options):
+        return "diffusion graph replay is not qualified for forecasting"
     if torch.is_grad_enabled():
         return "gradient-enabled execution"
     if not torch.is_tensor(x) or x.ndim not in (4, 5) or (x.ndim == 5 and x.shape[2] != 1):

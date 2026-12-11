@@ -45,6 +45,20 @@ jobs:
         run: |
           python tools/audit_contracts.py --comfy-root _comfy
           python -m pytest -q
+      - name: Check out the native prefetch loop
+        if: matrix.python == '3.12' && matrix.sampler == 'current'
+        uses: actions/checkout@v4
+        with:
+          repository: Comfy-Org/ComfyUI
+          ref: c21722a1c0b596629d055ac5f55490f42859ecdb
+          path: _prefetch
+      - name: Verify native prefetch and sampler contracts
+        if: matrix.python == '3.12' && matrix.sampler == 'current'
+        env:
+          COMFYUI_ROOT: ${{ github.workspace }}/_prefetch
+        run: |
+          python tools/audit_contracts.py --comfy-root _prefetch
+          python -m pytest -q tests/test_native_integration.py tests/test_spark_attention.py
       - name: Check import, CLI and packaging
         run: |
           python -m compileall -q comfyui_spectrum_krea2 tools

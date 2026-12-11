@@ -8,7 +8,15 @@ Based on **[Adaptive Spectral Feature Forecasting for Diffusion Sampling Acceler
 
 Version **0.2.2** adds a stage-selective extrapolation guard for Scale-Locked Krea 2. CPU tests exercise native Krea 2 model components and sampler source with small test weights. One real-checkpoint run confirms per-stage guard routing. Broad image fidelity, CUDA precision behavior and reproducible wall-clock acceleration remain unvalidated.
 
-The audited ComfyUI revision is [`7ad7adb38f6cbb6c2b0713d3bd44c3fb2b9c8ebe`](https://github.com/Comfy-Org/ComfyUI/tree/7ad7adb38f6cbb6c2b0713d3bd44c3fb2b9c8ebe). The integration checks the native sampler container by class and bound entrypoint, and checks model/solver source contracts rather than requiring that exact whole-repository version. Earlier native callback-container code is tested as well; logging changes alone do not disable forecasting. Changed contracts produce an explicit native fallback. Requires Python 3.10+, PyTorch 2.4+, and native Krea 2 support in ComfyUI. No additional runtime dependency or compiled extension is introduced.
+The original audited ComfyUI revision is [`7ad7adb38f6cbb6c2b0713d3bd44c3fb2b9c8ebe`](https://github.com/Comfy-Org/ComfyUI/tree/7ad7adb38f6cbb6c2b0713d3bd44c3fb2b9c8ebe). The integration checks the native sampler container by class and bound entrypoint, and checks model/solver source contracts rather than requiring that exact whole-repository version. Earlier native callback-container code is tested as well; logging changes alone do not disable forecasting. Changed contracts produce an explicit native fallback. Requires Python 3.10+, PyTorch 2.4+, and native Krea 2 support in ComfyUI. No additional runtime dependency or compiled extension is introduced.
+
+The additional [prefetch implementation](https://github.com/Comfy-Org/ComfyUI/commit/c21722a1c0b596629d055ac5f55490f42859ecdb)
+keeps the final-layer capture outside the block loop. Spectrum accepts that wrapper and loop as a pair,
+the reviewed sampler variants that release intermediates early, and the optional
+[shared projection implementation](https://github.com/Comfy-Org/ComfyUI/pull/18371).
+Unqualified diffusion graph replay stays native. Model patches and attention overrides retain their own
+route checks. A successful source check says nothing about CUDA speed or image fidelity.
+
 
 ## Install and use
 
