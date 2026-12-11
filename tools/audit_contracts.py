@@ -13,6 +13,7 @@ import sys
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from comfyui_spectrum_krea2.compat import source_digest
 from comfyui_spectrum_krea2.contracts import CONTRACTS
+from comfyui_spectrum_krea2.variants import PREFETCH, RELEASES
 
 REQUESTS={
     'comfy/ldm/krea2/model.py':{
@@ -71,9 +72,13 @@ def main():
         import pprint
         path.write_text('# SPDX-License-Identifier: GPL-3.0-or-later\n# Canonical AST SHA-256 contracts: ComfyUI '+revision+'\nCONTRACTS = '+pprint.pformat(found,sort_dicts=True)+'\n')
     else:
-        changed=sorted(k for k in set(found)|set(CONTRACTS) if found.get(k)!=CONTRACTS.get(k))
+        expected = dict(CONTRACTS)
+        if found.get("model.forward") == PREFETCH["model.forward"]:
+            expected.update(PREFETCH)
+        expected.update({k:v for k,v in RELEASES.items() if found.get(k) == v})
+        changed=sorted(k for k in set(found)|set(expected) if found.get(k)!=expected.get(k))
         if changed:
-            details = '; '.join(f"{key}: expected {CONTRACTS.get(key)!r}, audited {found.get(key)!r}" for key in changed)
+            details = '; '.join(f"{key}: expected {expected.get(key)!r}, audited {found.get(key)!r}" for key in changed)
             raise SystemExit('Native source contracts differ: ' + details)
         print(f'{len(found)} native source contracts match')
 

@@ -1336,3 +1336,23 @@ def test_split_cfg_correction_with_mixed_routes_is_not_a_same_route_anchor(nativ
     finally:
         session.solver_skip = False
         CURRENT.reset(token)
+
+
+def test_graph_replay_does_not_inherit_prefetch_qualification(native, monkeypatch):
+    from comfyui_spectrum_krea2.adapter import call_contract
+    model = tiny_model(native[0])
+    x, _, context = inputs(model)
+    _, session = setup_session(model, x)
+    monkeypatch.setattr(model, "diffusion_graphs", True, raising=False)
+    options = {"uuids": [uuid.UUID(int=1)], "cond_or_uncond": [0]}
+    with torch.no_grad():
+        assert "graph replay" in call_contract(session, model, x, context, None, options, {})
+        options["optimized_attention_override"] = object()
+        assert "graph replay" not in str(call_contract(session, model, x, context, None, options, {}))
+
+
+def test_changed_projection_helper_rejects_model(native, monkeypatch):
+    model = tiny_model(native[0])
+    assert model_contract(model)
+    monkeypatch.setattr(native[0], "_project_group", lambda *args: NotImplemented, raising=False)
+    assert not model_contract(model)

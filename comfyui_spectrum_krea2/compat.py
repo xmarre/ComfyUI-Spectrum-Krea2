@@ -8,6 +8,9 @@ import json
 import textwrap
 from functools import lru_cache
 from .contracts import CONTRACTS
+from .variants import PREFETCH, PROJECTIONS, RELEASES
+
+_VARIANTS = {"prefetch": PREFETCH, "projections": PROJECTIONS}
 
 
 def canonical_ast(node):
@@ -38,9 +41,12 @@ def digest(function):
 
 
 @lru_cache(maxsize=64)
-def verified(function, contract):
+def verified(function, contract, variant=None):
     try:
-        return digest(function) == CONTRACTS[contract]
+        actual = digest(function)
+        if variant is not None:
+            return actual == _VARIANTS[variant][contract]
+        return actual == CONTRACTS[contract] or actual == RELEASES.get(contract)
     except (OSError, TypeError, KeyError, SyntaxError):
         return False
 
@@ -62,12 +68,34 @@ def model_contract(inner):
                "last.forward": type(inner.last).forward}
     if "forward" in inner.last.__dict__:
         return False
-    if not all(verified(fn, key) for key, fn in methods.items()):
+    # Match the wrapper and block loop as a pair. The capture hook clones
+    # final-layer inputs, so reuse of the joint buffer cannot mutate history.
+    prefetch = verified(type(inner).forward, "model.forward", "prefetch")
+    if prefetch and not hasattr(inner, "diffusion_graphs"):
+        return False
+
+    def matches(fn, key):
+        variant = "prefetch" if prefetch and key in PREFETCH else None
+        return verified(fn, key, variant)
+
+    if not all(matches(fn, key) for key, fn in methods.items()):
+        return False
+    source = inspect.getmodule(type(inner))
+    grouped = hasattr(source, "_project_group")
+    if grouped and not all(verified(getattr(source, name, None), "native." + name, "projections")
+                           for name in ("_project_group", "_range")):
         return False
     for module in inner.modules():
         if "forward" in module.__dict__ or module._forward_hooks or module._forward_pre_hooks:
             return False
         if type(module).__module__ == "comfy.ldm.krea2.model":
-            if not verified(type(module).forward, type(module).__name__ + ".forward"):
+            key = type(module).__name__ + ".forward"
+            if grouped and key in PROJECTIONS:
+                if not verified(type(module).forward, key, "projections"):
+                    return False
+            elif not matches(type(module).forward, key):
+                return False
+        elif grouped and getattr(source, "_SHARE_INT8", False) and hasattr(type(module), "shared_int8_input"):
+            if not verified(type(module).shared_int8_input, "linear.shared_int8_input", "projections"):
                 return False
     return True
