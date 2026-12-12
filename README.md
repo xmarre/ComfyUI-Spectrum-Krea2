@@ -6,7 +6,7 @@ Based on **[Adaptive Spectral Feature Forecasting for Diffusion Sampling Acceler
 
 ## Status
 
-Version **0.2.2** adds a stage-selective extrapolation guard for Scale-Locked Krea 2. CPU tests exercise native Krea 2 model components and sampler source with small test weights. One real-checkpoint run confirms per-stage guard routing. Broad image fidelity, CUDA precision behavior and reproducible wall-clock acceleration remain unvalidated.
+Version **0.3.0** adds source-qualified ModeExplorer, ReDiverse-FT and Scale-Locked NAG/ASAG interoperability, retaining the stage-selective extrapolation guard. CPU tests exercise native Krea 2 model components and sampler source with small test weights. One real-checkpoint run confirms per-stage guard routing. Broad image fidelity, CUDA precision behavior and reproducible wall-clock acceleration remain unvalidated.
 
 The original audited ComfyUI revision is [`7ad7adb38f6cbb6c2b0713d3bd44c3fb2b9c8ebe`](https://github.com/Comfy-Org/ComfyUI/tree/7ad7adb38f6cbb6c2b0713d3bd44c3fb2b9c8ebe). The integration checks the native sampler container by class and bound entrypoint, and checks model/solver source contracts rather than requiring that exact whole-repository version. Earlier native callback-container code is tested as well; logging changes alone do not disable forecasting. Changed contracts produce an explicit native fallback. Requires Python 3.10+, PyTorch 2.4+, and native Krea 2 support in ComfyUI. No additional runtime dependency or compiled extension is introduced.
 
@@ -136,7 +136,7 @@ These are scheduling results from CPU execution tests. They show which evaluatio
 
 Open a UI `.json` file from [examples](examples/README.md). Files ending `.api.json` are corresponding API prompts. Paired files differ only in Spectrum enablement and output filename. Choose your installed model/encoder/VAE filenames in both copies. The RAW reference pair also requires an input image.
 
-[v0.2.2 release notes](docs/releases/v0.2.2.md) summarize the stage control and validation. [GPU validation](docs/GPU_VALIDATION.md) supplies the test matrix, paired image-review protocol, benchmark runner and PSNR/SSIM/optional LPIPS comparison tool. [Architecture](docs/ARCHITECTURE.md) documents interception, lifecycle, numerical formulation and compatibility boundaries. [Validation evidence](docs/VALIDATION.md) records checks actually run.
+[v0.3.0 release notes](docs/releases/v0.3.0.md) summarize companion qualification and validation; [v0.2.2](docs/releases/v0.2.2.md) documents the stage control. [GPU validation](docs/GPU_VALIDATION.md) supplies the test matrix, paired image-review protocol, benchmark runner and PSNR/SSIM/optional LPIPS comparison tool. [Architecture](docs/ARCHITECTURE.md) documents interception, lifecycle, numerical formulation and compatibility boundaries. [Validation evidence](docs/VALIDATION.md) records checks actually run.
 
 ## Attribution and licensing
 
@@ -203,7 +203,7 @@ only inside each guided model evaluation. Spectrum qualifies exactly that
 installation (Scale-Locked `krea2_nag`, API 1): the patch object, its owner,
 the frozen settings and the bound model are verified at sampler entry and on
 every model call. Production ModeExplorer is qualified when both providers
-implement the verified NAG composition contract ([ModeExplorer PR #2](https://github.com/xmarre/ComfyUI-ModeExplorer/pull/2)).
+implement the verified NAG composition contract ([ModeExplorer v0.2.0](https://github.com/xmarre/ComfyUI-ModeExplorer/releases/tag/v0.2.0)).
 Its generated-image feature edit, isolated references and ReDiverse-FT native linear hooks retain NAG; the
 existing guarded/full Spectrum policy remains in effect. The selected
 explicit attention override is pinned for the invocation. Other input
@@ -264,8 +264,8 @@ feature-attempt anchors used by later forecasts. Read the realized decision
 sequence when comparing two runs. Identical settings can still yield different
 routes when a data-dependent check rejects a forecast.
 
-Use the companion [ModeExplorer PR #1](https://github.com/xmarre/ComfyUI-ModeExplorer/pull/1)
-for the paired overlay and example graphs. Scale-Locked's stage-specific
+Use [ModeExplorer v0.2.0](https://github.com/xmarre/ComfyUI-ModeExplorer/releases/tag/v0.2.0)
+for the companion integration and example graphs. Scale-Locked's stage-specific
 guards and solver updates retain their existing behavior. Full-checkpoint GPU
 performance and image quality require separate measurements.
 
