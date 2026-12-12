@@ -19,7 +19,7 @@ Container regressions cover renamed parameters, extra optional arguments, variad
 
 Regression coverage distinguishes precondition rejection from corrupted prediction history: horizon misses retain genuine actual anchors, while nonfinite predictions clear them. Turbo respects explicit warmup and tail settings; the console report includes effective values. Regression forecasts always require at least degree+1 actual anchors and apply the in-domain, degenerate-span, weight-magnitude and nonfinite bounds. The optional one-point bootstrap is the exception: it may forecast the second step from a single actual anchor by holding that anchor's features, so the coordinate, span and weight checks do not apply to it; the nonfinite check still does. The additional history-span extrapolation-distance guard defaults to 0.5, accepts a configurable ratio or can be explicitly disabled. Native CPU integration cases for the Krea 2 `simple` 18-step sigma schedule, truncated to the last 7 and 8 steps, verify the two guard states and relaxed settings; these exercise execution decisions and do not establish visual fidelity.
 
-GitHub Actions tests Python 3.10/3.12/3.13, an additional earlier-container lane, and both full-host container variants. [PR #2 checks](https://github.com/xmarre/ComfyUI-Spectrum-Krea2/pull/2/checks) show the current remote results.
+GitHub Actions tests Python 3.10/3.12/3.13, an additional earlier-container lane, and both full-host container variants. [GitHub Actions](https://github.com/xmarre/ComfyUI-Spectrum-Krea2/actions) shows the remote results for current revisions.
 
 Matched examples and the [GPU protocol](GPU_VALIDATION.md) remain the route to real-image acceptance. The benchmark runner has not executed GPU generation; no measured speedup, reduced-weight fidelity, perceptual quality or optimal default is claimed.
 
@@ -62,3 +62,8 @@ An independently supplied matched-seed Krea 2 Turbo ER-SDE pair, 3920 × 5888 pi
 The Spectrum execution report records 14 planner steps (**9 actual, 5 forecasts**) and 4 high-resolution steps (**4 actual, no forecasts**). The conservative 0.50 history-span guard rejected two planner forecasts and the only eligible high-resolution forecast. Full prompt durations were **114.88 s (Spectrum)** and **112.35 s (native)**. Warmed model/LoRA/text-encoder cache states differed between the two runs, so these totals do **not** demonstrate an end-to-end speedup. Approximate sampler progress durations were 16 vs 20 seconds for the planner, and 78 vs 82 seconds for high resolution; these single observations lack GPU synchronization and controlled warmup. The pair used ER-SDE, not SA-Solver PECE, so it gives no basis to change the default PECE policy from `off` to an accelerated option.
 
 These observations establish a useful single-case composition comparison. They do not verify reliable identity preservation, prompt adherence, CUDA numerical fidelity or acceleration over multiple seeds and workloads.
+
+The native Krea 2 source audit also recognizes the ConvRot gated-projection
+variant. Its contract covers the native forward entry, the inspected gate
+helpers and the mixed-precision dispatch guards. Forecast eligibility still
+requires the existing model, sampler and patch contracts.

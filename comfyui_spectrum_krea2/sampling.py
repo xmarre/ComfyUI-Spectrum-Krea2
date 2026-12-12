@@ -158,6 +158,35 @@ def validate_sampler(executor, model_wrap, sigmas, extra_args):
     return None
 
 
+
+def update_mode_explorer_regime(session, model_options=None):
+    """Keep forecast anchors within one early-feature operator regime."""
+    policy = session.patch_policy
+    mode = getattr(policy, "mode_explorer", None)
+    if (mode is None or getattr(mode.settings, "full_spectrum", False)
+            or session.step >= len(session.sigmas)):
+        # Full Spectrum retains the exact native/forecast selection policy and
+        # forecast history even across ModeExplorer's guided/native boundary.
+        return
+    guided = mode.guides(session.sigmas[session.step], session.step,
+                         session.batch, session.stage)
+    if mode.guidance_pending is not None and model_options is not None:
+        guided = mode.guidance_pending(model_options, session.sigmas[session.step])
+    previous = session.mode_explorer_regime
+    if previous is None:
+        session.mode_explorer_regime = guided
+    elif guided != previous:
+        session.streams.clear()
+        session.anchor_regime_start = max(session.anchor_regime_start, session.step)
+        session.force_native_step = session.step
+        if previous is not None:
+            session.reason("ModeExplorer early-feature regime transition")
+        session.mode_explorer_regime = guided
+    if guided:
+        session.force_native_step = session.step
+        session.counts["mode_explorer_native_steps"] += int(session.predict_calls == 0)
+
+
 class Binding:
     """Immutable installation identity; all mutable sampling state is invocation-local."""
     def __init__(self, config):
@@ -165,6 +194,13 @@ class Binding:
 
     def sampler(self, executor, model_wrap, sigmas, extra_args, callback, noise,
                 latent_image=None, denoise_mask=None, disable_pbar=False):
+        # CFGGuider provides a private options clone at this boundary. Restore
+        # only a verified Spark reinstaller over a later dense selector.
+        from .spark_attention import rebind_sampling_options, _dense_override
+
+        if isinstance(extra_args, dict) and isinstance(extra_args.get("model_options"), dict):
+            rebind_sampling_options(getattr(model_wrap, "model_patcher", None),
+                                    extra_args["model_options"], _dense_override)
         if self.config.debug:
             try:
                 signature = str(inspect.signature(executor.original))
@@ -238,10 +274,21 @@ class Binding:
             # model between SA's shared actual anchors and a dense output.
             reason = reason or "timestep-ranged conditioning is not forecast-enabled with SA-Solver"
         session.model_function_wrapper = model_options.get("model_function_wrapper")
-        from .qualified_patches import qualify
+        from .qualified_patches import qualify, NAG_KEY
         session.patch_policy, _ = qualify(model_options)
+        session.nag_present = NAG_KEY in (model_options.get("transformer_options", {}) or {})
         if reason:
             session.disable(reason)
+        if session.nag_present:
+            nag = getattr(session.patch_policy, "nag", None)
+            if nag is None or reason:
+                LOG.warning("Spectrum Krea 2: NAG-conditioned forecasting rejected (stage=%s): %s",
+                            stage, reason or "NAG installation is not qualified")
+            elif session.native_only:
+                LOG.info("Spectrum Krea 2: NAG qualified (%s); forecasting disabled by native-only scope",
+                         nag.describe())
+            else:
+                LOG.info("Spectrum Krea 2: NAG-conditioned forecasting qualified (%s)", nag.describe())
         token = CURRENT.set(session)
 
         def on_step(step, x0, x, total):
@@ -334,6 +381,7 @@ class Binding:
                     session.active_step = prior
                     session.correction_step = None
             session.disable("PECE correction sigma/order mismatch")
+        update_mode_explorer_regime(session, model_options)
         session.predict_calls += 1
         if session.predict_calls != 1 or session.step >= len(session.coordinates):
             session.disable("repeated or off-schedule denoiser opportunity")
