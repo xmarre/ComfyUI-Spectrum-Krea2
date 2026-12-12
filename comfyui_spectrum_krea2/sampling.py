@@ -194,6 +194,13 @@ class Binding:
 
     def sampler(self, executor, model_wrap, sigmas, extra_args, callback, noise,
                 latent_image=None, denoise_mask=None, disable_pbar=False):
+        # CFGGuider provides a private options clone at this boundary. Restore
+        # only a verified Spark reinstaller over a later dense selector.
+        from .spark_attention import rebind_sampling_options, _dense_override
+
+        if isinstance(extra_args, dict) and isinstance(extra_args.get("model_options"), dict):
+            rebind_sampling_options(getattr(model_wrap, "model_patcher", None),
+                                    extra_args["model_options"], _dense_override)
         if self.config.debug:
             try:
                 signature = str(inspect.signature(executor.original))
@@ -267,10 +274,21 @@ class Binding:
             # model between SA's shared actual anchors and a dense output.
             reason = reason or "timestep-ranged conditioning is not forecast-enabled with SA-Solver"
         session.model_function_wrapper = model_options.get("model_function_wrapper")
-        from .qualified_patches import qualify
+        from .qualified_patches import qualify, NAG_KEY
         session.patch_policy, _ = qualify(model_options)
+        session.nag_present = NAG_KEY in (model_options.get("transformer_options", {}) or {})
         if reason:
             session.disable(reason)
+        if session.nag_present:
+            nag = getattr(session.patch_policy, "nag", None)
+            if nag is None or reason:
+                LOG.warning("Spectrum Krea 2: NAG-conditioned forecasting rejected (stage=%s): %s",
+                            stage, reason or "NAG installation is not qualified")
+            elif session.native_only:
+                LOG.info("Spectrum Krea 2: NAG qualified (%s); forecasting disabled by native-only scope",
+                         nag.describe())
+            else:
+                LOG.info("Spectrum Krea 2: NAG-conditioned forecasting qualified (%s)", nag.describe())
         token = CURRENT.set(session)
 
         def on_step(step, x0, x, total):

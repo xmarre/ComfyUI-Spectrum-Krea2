@@ -8,6 +8,11 @@ import json
 import textwrap
 from functools import lru_cache
 from .contracts import CONTRACTS
+from .variants import GATED_PROJECTIONS, PREFETCH, PROJECTIONS, RELEASES
+
+_VARIANTS = {
+    "prefetch": PREFETCH, "projections": PROJECTIONS, "gated_projections": GATED_PROJECTIONS,
+}
 
 
 def canonical_ast(node):
@@ -38,9 +43,12 @@ def digest(function):
 
 
 @lru_cache(maxsize=64)
-def verified(function, contract):
+def verified(function, contract, variant=None):
     try:
-        return digest(function) == CONTRACTS[contract]
+        actual = digest(function)
+        if variant is not None:
+            return actual == _VARIANTS[variant][contract]
+        return actual == CONTRACTS[contract] or actual == RELEASES.get(contract)
     except (OSError, TypeError, KeyError, SyntaxError):
         return False
 
@@ -54,7 +62,7 @@ def native_model(inner):
 def model_contract(inner):
     if not native_model(inner):
         return False
-    if any(k in inner.__dict__ for k in ("forward", "_forward", "process_img", "_unpack_context")):
+    if any(k in inner.__dict__ for k in ("forward", "_forward", "_forward_native", "process_img", "_unpack_context")):
         return False
     methods = {"model._forward": type(inner)._forward, "model.forward": type(inner).forward,
                "model.process_img": type(inner).process_img,
@@ -62,12 +70,51 @@ def model_contract(inner):
                "last.forward": type(inner.last).forward}
     if "forward" in inner.last.__dict__:
         return False
-    if not all(verified(fn, key) for key, fn in methods.items()):
+    # Match the wrapper and block loop as a pair. The capture hook clones
+    # final-layer inputs, so reuse of the joint buffer cannot mutate history.
+    prefetch = verified(type(inner).forward, "model.forward", "prefetch")
+    if prefetch and not hasattr(inner, "diffusion_graphs"):
+        return False
+
+    source = inspect.getmodule(type(inner))
+    grouped = hasattr(source, "_project_group")
+    gated = hasattr(source, "_prepare_gate")
+    if gated:
+        if not (prefetch and grouped):
+            return False
+        methods["model._forward_native"] = getattr(type(inner), "_forward_native", None)
+
+    projection_variant = "gated_projections" if gated else "projections"
+    projection_contract = _VARIANTS[projection_variant]
+
+    def matches(fn, key):
+        if gated and key in GATED_PROJECTIONS:
+            return verified(fn, key, "gated_projections")
+        variant = "prefetch" if prefetch and key in PREFETCH else None
+        return verified(fn, key, variant)
+
+    if not all(matches(fn, key) for key, fn in methods.items()):
+        return False
+    if grouped and not all(verified(getattr(source, key.removeprefix("native."), None), key,
+                                    projection_variant)
+                           for key in projection_contract if key.startswith("native.")):
         return False
     for module in inner.modules():
         if "forward" in module.__dict__ or module._forward_hooks or module._forward_pre_hooks:
             return False
         if type(module).__module__ == "comfy.ldm.krea2.model":
-            if not verified(type(module).forward, type(module).__name__ + ".forward"):
+            key = type(module).__name__ + ".forward"
+            if grouped and key in projection_contract:
+                if not verified(type(module).forward, key, projection_variant):
+                    return False
+            elif not matches(type(module).forward, key):
+                return False
+        elif grouped and hasattr(type(module), "shared_int8_input"):
+            use_shared = getattr(source, "_SHARE_INT8", False)
+            if (gated or use_shared) and not all(
+                name not in module.__dict__ and verified(getattr(type(module), name, None), key, projection_variant)
+                for key in projection_contract if key.startswith("linear.")
+                for name in (key.removeprefix("linear."),)
+            ):
                 return False
     return True

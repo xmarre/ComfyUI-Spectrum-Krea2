@@ -7,7 +7,7 @@ import torch
 from .compat import native_model, verified
 from .forecast import ForecastUnavailable, ForecastNonfinite
 from .runtime import CURRENT, UNOBSERVED
-from .qualified_patches import matches, DiffAidGainUnavailable
+from .qualified_patches import matches, realized_route, nag_context_counts, DiffAidGainUnavailable
 
 MODE_EXPLORER_DEFERRED_PROBES = True
 
@@ -17,6 +17,9 @@ CAPTURE = contextvars.ContextVar("spectrum_krea2_capture", default=None)
 def call_contract(session, inner, x, context, ref_latents, options, kwargs):
     if inner is not session.model or not native_model(inner):
         return "model identity changed"
+    if (getattr(inner, "diffusion_graphs", False) and not options.get("patches")
+            and "optimized_attention_override" not in options):
+        return "diffusion graph replay is not qualified for forecasting"
     if torch.is_grad_enabled():
         return "gradient-enabled execution"
     if not torch.is_tensor(x) or x.ndim not in (4, 5) or (x.ndim == 5 and x.shape[2] != 1):
@@ -34,6 +37,9 @@ def call_contract(session, inner, x, context, ref_latents, options, kwargs):
         return "conditioning encoder is incompatible"
     if not matches(session.patch_policy, options):
         return "external transformer modifications are active"
+    nag = getattr(session.patch_policy, "nag", None)
+    if nag is not None and nag.inner is not inner:
+        return "NAG is bound to another Krea 2 model"
     if kwargs.get("control") is not None:
         return "control conditioning is active"
     unknown = set(kwargs) - {"control", "ref_latents_method"}
@@ -92,6 +98,117 @@ def enter_diffaid_regime(session, stream, options, x, step):
     session.diffaid_regime = regime
 
 
+def nag_skip_transition(session, options):
+    """Return (changed, reason) for a solver-owned skip under NAG."""
+    nag = getattr(session.patch_policy, "nag", None)
+    if nag is None:
+        return False, None
+    try:
+        regime = nag.regime(options)
+    except RuntimeError as exc:
+        return False, str(exc)
+    if regime is None:
+        return False, None
+    return session.nag_regime is UNOBSERVED or session.nag_regime != regime, None
+
+
+def nag_guided(policy, options):
+    """Whether this evaluation runs NAG (raises if its regime is unavailable)."""
+    nag = getattr(policy, "nag", None)
+    return nag is not None and nag.regime(options) is not False
+
+
+def predicted_phase(policy, x, context, refs, inner, guided, options=None):
+    """Route prediction for the evaluation's actual guidance regime."""
+    spark = getattr(policy, "spark", None)
+    # A CUDA graph cannot run the grouping planner (eigh synchronizes).
+    # Never forecast across a capture boundary on the basis of an old anchor.
+    if spark is not None and x is not None and x.device.type == "cuda":
+        import torch
+        with torch.cuda.device(x.device):
+            if torch.cuda.is_current_stream_capturing():
+                return None
+    base = spark.phase(options or {}) if spark is not None else "native"
+    nag = getattr(policy, "nag", None)
+    if guided and base is not None and nag is not None:
+        partition_phase = getattr(nag.owner, "spark_partition_phase", None)
+        if callable(partition_phase):
+            h, w = x.shape[-2:]
+            tokens = ((h + inner.patch - 1) // inner.patch) * ((w + inner.patch - 1) // inner.patch)
+            try:
+                mask = partition_phase(options or {}, tokens, x.device, context.dtype)
+            except RuntimeError:
+                return None
+            if mask is not None:
+                # The experimental execution needs the per-block witness
+                # contract; older companion versions cannot establish it.
+                if any(route not in ("native", "dense", "spark") for route in mask):
+                    return None
+                # A non-partitioned native Spark call has no dispatch witness.
+                # If it could be sparse, do not forecast on a mixed route.
+                if (spark is not None and base == "spark-window" and x.device.type == "cuda"
+                        and "native" in mask):
+                    return None
+                return ("asag-spark-partitions", base, mask)
+    if spark is not None:
+        return base
+    if nag is None:
+        return policy.phase(x, context, refs, inner)
+    return policy.phase(x, context, refs, inner, guided=guided)
+
+
+def spark_partition_witness(policy, phase):
+    if not isinstance(phase, tuple) or phase[0] != "asag-spark-partitions":
+        return None
+    return policy.nag.owner.spark_partition_witness()
+
+
+def spark_partition_matches(policy, phase, before):
+    if before is None:
+        return True
+    after = spark_partition_witness(policy, phase)
+    if len(before) != 5 or len(after) != 5:
+        return False
+    evaluations, plan, expected, actual, realized = after
+    return (evaluations == before[0] + 1 and plan == phase[2] and realized == plan
+            and expected - before[2] == actual - before[3] == plan.count("spark"))
+
+
+def context_deltas(before, after):
+    if before is None or after is None:
+        return None
+    return tuple(b - a for a, b in zip(before, after))
+
+
+def enter_nag_regime(session, stream, options, step):
+    """Discard history across a NAG sigma-window boundary.
+
+    Returns True when this evaluation is NAG-guided. Inside the window the
+    NAG-guided operator is a fixed function of the sampling state; across its
+    boundary no retained anchor predicts the other operator.
+    """
+    nag = getattr(session.patch_policy, "nag", None)
+    if nag is None:
+        return False
+    regime = nag.regime(options)
+    if regime is None:
+        return True
+    stream_changed = stream.nag_regime is not UNOBSERVED and stream.nag_regime != regime
+    global_changed = session.nag_regime is not UNOBSERVED and session.nag_regime != regime
+    if stream_changed:
+        stream.history.clear()
+        stream.last_actual = -1
+        stream.actual_anchors = 0
+    if global_changed or stream_changed:
+        # SA dense-output anchors are shared by all streams.
+        session.anchor_regime_start = max(session.anchor_regime_start, step)
+        session.reason("NAG sigma-window transition")
+        session.counts["nag_regime_reset"] += 1
+    stream.nag_regime = regime
+    session.nag_regime = regime
+    return bool(regime)
+
+
 def note_route(session, step, kind, realized):
     """Record a realized route; exclude a step whose branches mixed routes.
 
@@ -138,9 +255,21 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
             mode = getattr(session.patch_policy, "mode_explorer", None)
             if mode is not None and mode.prepare_native is not None and matches(session.patch_policy, options):
                 mode.prepare_native(options)
+        nag = (getattr(session.patch_policy, "nag", None)
+               if session is not None and session.binding is binding else None)
+        witnessed = nag.owner.stats.active_forwards if nag is not None else 0
         result = executor(x, timesteps, context, attention_mask, ref_latents, options, **kwargs)
         if session is not None and session.binding is binding:
             session.counts["actual"] += 1
+            if nag is not None:
+                expected = nag.regime(options) is not False
+                ran = nag.owner.stats.active_forwards - witnessed
+                session.counts["nag_actual_expected"] += int(expected)
+                session.counts["nag_actual"] += ran
+                if ran != int(expected):
+                    # A guided evaluation whose NAG input patch did not run (or
+                    # an unexpected one) must never anchor guided forecasts.
+                    session.disable("NAG execution was not witnessed as configured")
             session.note_decision("actual", options)
         return result
     if session is None or session.binding is not binding:
@@ -160,13 +289,22 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
             reason = "active weight patches changed"
         skip_phase = "native"
         if reason is None and session.patch_policy is not None:
-            skip_phase = session.patch_policy.phase(x, context, ref_latents, inner)
-            if skip_phase is None:
-                reason = "qualified Sol-Krea2 sampling scope was lost"
+            try:
+                skip_guided = nag_guided(session.patch_policy, options)
+            except RuntimeError as exc:
+                reason = "NAG regime unavailable: " + str(exc)
+            else:
+                skip_phase = predicted_phase(session.patch_policy, x, context, ref_latents, inner, skip_guided, options)
+                if skip_phase is None:
+                    reason = "qualified attention route was unavailable"
         regime_changed = False
         transition = "Diff-Aid sigma-window transition"
         if reason is None:
             regime_changed, reason = diffaid_skip_transition(session, options, x)
+        if reason is None and not regime_changed:
+            nag_changed, reason = nag_skip_transition(session, options)
+            if nag_changed:
+                regime_changed, transition = True, "NAG sigma-window transition"
         if (reason is None and not regime_changed and session.attention_route is not None
                 and skip_phase != session.attention_route):
             # The skip would extrapolate anchors evaluated under another
@@ -203,6 +341,11 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
             # will replace this placeholder with exact-correction-anchor output.
             session.counts["forecast"] += 1
             session.counts["pece_solver_skip"] += 1
+            nag = getattr(session.patch_policy, "nag", None)
+            if nag is not None and nag.regime(options) is not False:
+                # A solver-owned skip of a guided predicted phase, not a
+                # feature forecast: reported separately from nag_forecast.
+                session.counts["nag_pece_solver_skip"] += 1
             session.note_decision("pece_skip", options)
             session.served_forecast = True
             return torch.zeros_like(x)
@@ -212,18 +355,48 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
             return native()
         # A native PECE correction replaces its step's anchor in SA history.
         # Track the route it realizes so dense output never mixes routes.
+        try:
+            correction_guided = nag_guided(session.patch_policy, options)
+        except RuntimeError as exc:
+            session.disable("NAG regime unavailable: " + str(exc))
+            return native()
+        correction_nag = getattr(session.patch_policy, "nag", None)
+        if (getattr(session.patch_policy, "spark", None) is not None
+                or getattr(getattr(getattr(correction_nag, "owner", None), "asag", None),
+                           "execution", None) == "partitioned_spark"):
+            if not matches(session.patch_policy, options):
+                session.disable("Spark-Attn dispatcher changed during correction")
+                return native()
+            correction_phase = predicted_phase(session.patch_policy, x, context, ref_latents, inner, correction_guided, options)
+            if correction_phase is None:
+                session.disable("Spark-Attn sigma window unavailable during correction")
+                return native()
+        else:
+            correction_phase = "native"
         before_sol = session.patch_policy.sol_status()
+        before_contexts = nag_context_counts(session.patch_policy)
+        before_spark = spark_partition_witness(session.patch_policy, correction_phase)
         output = native()
+        if not spark_partition_matches(session.patch_policy, correction_phase, before_spark):
+            session.anchor_regime_start = max(session.anchor_regime_start, session.correction_step + 1)
+            session.disable("ASAG Spark partition execution differed from the predicted correction route")
+            return output
         after_sol = session.patch_policy.sol_status()
         if before_sol is None:
-            realized = "native"
+            realized = correction_phase
         elif (after_sol is None or
                 after_sol["actual_evaluations"] != before_sol["actual_evaluations"] + 1):
             session.disable("Sol-Krea2 native execution was not witnessed")
             return output
         else:
-            realized = "sol" if after_sol["sparse_calls"] > before_sol["sparse_calls"] else "dense"
-        if session.attention_route is not None and realized != session.attention_route:
+            realized = realized_route(
+                session.patch_policy, before_sol, after_sol, executor.class_obj, correction_guided,
+                context_deltas(before_contexts, nag_context_counts(session.patch_policy)))
+        if realized == "partial":
+            # This corrected anchor belongs to no route; no dense output may use it.
+            session.anchor_regime_start = max(session.anchor_regime_start, session.correction_step + 1)
+            session.reason("partial Sol execution excluded from forecast anchors")
+        elif session.attention_route is not None and realized != session.attention_route:
             session.anchor_regime_start = max(session.anchor_regime_start, session.correction_step)
             session.reason("numerical attention backend transition")
         note_route(session, session.correction_step, "correction", realized)
@@ -234,7 +407,10 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
     if session.weight_owner.current_weight_patches_uuid != session.weight_identity:
         reason = "active weight patches changed"
     if reason:
-        session.reason(reason)
+        if getattr(session.patch_policy, "spark", None) is not None:
+            session.disable(reason)
+        else:
+            session.reason(reason)
         session.streams.clear()
         return native()
     key = stream_key(x, context, ref_latents, options, kwargs, inner)
@@ -243,9 +419,14 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
         return native()
     step = session.active_step
     policy = session.patch_policy
-    phase = policy.phase(x, context, ref_latents, inner) if policy is not None else "native"
+    try:
+        guided = nag_guided(policy, options)
+    except RuntimeError as exc:
+        session.disable("NAG regime unavailable: " + str(exc))
+        return native()
+    phase = predicted_phase(policy, x, context, ref_latents, inner, guided, options) if policy is not None else "native"
     if phase is None:
-        session.disable("qualified Sol-Krea2 sampling scope was lost")
+        session.disable("qualified attention route was unavailable")
         return native()
     planned_transition = stream.route is not None and stream.route != phase
     if planned_transition:
@@ -264,6 +445,11 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
         enter_diffaid_regime(session, stream, options, x, step)
     except DiffAidGainUnavailable as exc:
         session.disable(str(exc))
+        return native()
+    try:
+        guided_regime = enter_nag_regime(session, stream, options, step)
+    except RuntimeError as exc:
+        session.disable("NAG regime unavailable: " + str(exc))
         return native()
     mode = session.forecast_mode(stream)
     if step > 0 and (session.anchor_regime_start == step or
@@ -294,6 +480,7 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
         else:
             stream.last_step = step
             session.counts["forecast"] += 1
+            session.counts["nag_forecast"] += int(guided_regime)
             session.note_decision(mode, options, stream=stream)
             session.served_forecast = True
             if mode == "bootstrap":
@@ -318,6 +505,8 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
         return None
 
     before_sol = policy.sol_status() if policy is not None else None
+    before_contexts = nag_context_counts(policy)
+    before_spark = spark_partition_witness(policy, phase)
     token = CAPTURE.set(capture_id)
     handle = None
     try:
@@ -328,6 +517,11 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
             handle.remove()
         CAPTURE.reset(token)
     stream.last_step = step
+    if not spark_partition_matches(policy, phase, before_spark):
+        stream.history.clear()
+        session.anchor_regime_start = max(session.anchor_regime_start, step + 1)
+        session.disable("ASAG Spark partition execution differed from the predicted route")
+        return output
     if before_sol is not None:
         after_sol = policy.sol_status()
         if (after_sol is None or
@@ -335,9 +529,22 @@ def diffusion(binding, executor, x, timesteps, context, attention_mask=None,
             session.disable("Sol-Krea2 native execution was not witnessed")
             stream.history.clear()
             return output
-        realized = "sol" if after_sol["sparse_calls"] > before_sol["sparse_calls"] else "dense"
+        realized = realized_route(policy, before_sol, after_sol, inner, guided,
+                                  context_deltas(before_contexts, nag_context_counts(policy)))
     else:
-        realized = "native"
+        realized = phase
+    if realized == "partial":
+        # Incomplete or unexpected sparse execution matches no route. It must
+        # neither enter nor seed forecast history, nor anchor SA dense output;
+        # the next step is the first of a new regime and runs natively.
+        stream.history.clear()
+        stream.last_actual = -1
+        stream.actual_anchors = 0
+        stream.route = realized
+        session.anchor_regime_start = max(session.anchor_regime_start, step + 1)
+        session.reason("partial Sol execution excluded from forecast anchors")
+        note_route(session, step, "predictor", realized)
+        return output
     # The preflight already invalidated history when it predicted a route
     # change. Compare a witnessed actual against that prediction; do not
     # invalidate or report the same dense-to-sparse transition twice.

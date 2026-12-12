@@ -32,6 +32,8 @@ class Stream:
     actual_anchors: int = 0
     # Diff-Aid sigma-window gain shared by every retained history anchor.
     diffaid_regime: object = UNOBSERVED
+    # NAG sigma-window regime (guided or not) shared by every retained anchor.
+    nag_regime: object = UNOBSERVED
     feature_attempted_anchors: set = field(default_factory=set)
 
 
@@ -93,6 +95,10 @@ class Session:
     # Diff-Aid sigma-window gain at its first evaluation and at every change.
     diffaid_gains: list = field(default_factory=list)
     denoiser_decisions: list = field(default_factory=list)
+    # NAG regime of the latest actual evaluation of any stream.
+    nag_regime: object = UNOBSERVED
+    # NAG installation found in the sampler's model options (qualified or not).
+    nag_present: bool = False
 
     def disable(self, reason):
         if self.disabled_reason is None:
@@ -133,6 +139,26 @@ class Session:
                 if coordinate in stream.feature_attempted_anchors
             ]
         self.denoiser_decisions.append(entry)
+
+    def nag_report(self):
+        if not self.nag_present:
+            return None
+        nag = getattr(self.patch_policy, "nag", None)
+        if nag is None:
+            status = "rejected"
+        elif self.native_only:
+            status = "native_only"
+        elif self.disabled_reason is not None:
+            status = "disabled"
+        else:
+            status = "active"
+        return {"qualified": nag is not None, "status": status,
+                "configuration": nag.describe() if nag is not None else None,
+                "nag_actual": self.counts["nag_actual"],
+                "nag_actual_expected": self.counts["nag_actual_expected"],
+                "nag_forecast": self.counts["nag_forecast"],
+                "nag_pece_solver_skip": self.counts["nag_pece_solver_skip"],
+                "regime_resets": self.counts["nag_regime_reset"]}
 
     @property
     def nbytes(self):
@@ -216,5 +242,6 @@ class Session:
                 "fallback": self.disabled_reason, "actual_reasons": dict(self.reasons),
                 "diffaid_gains": [dict(entry) for entry in self.diffaid_gains],
                 "native_only": self.native_only, "stage": self.stage,
+                "nag": self.nag_report(),
                 "denoiser_decisions": list(self.denoiser_decisions),
                 "mode_explorer_native_steps": self.counts["mode_explorer_native_steps"]}

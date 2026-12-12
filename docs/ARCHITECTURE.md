@@ -195,3 +195,59 @@ supports the runtime predicate. Full mode bypasses that regime override. Debug r
 record actual and forecast dispatch, rejected candidates, and the retained anchors
 associated with a feature edit attempt. Stochastic solver transitions and the
 Scale-Locked stage policy remain owned by Spectrum and the outer sampler.
+
+
+### Scale-Locked Krea 2 NAG qualification
+
+Scale-Locked's Krea 2 NAG appends the negative text rows after the image rows
+through a native `post_input` patch and, for that evaluation only, installs an
+attention override that evaluates `[positive text | image]` and
+`[negative text | image]` and returns NAG-guided image attention to the native
+gate and output projection. Native output selection, and therefore the capture
+slice `combined[:, text_length:text_length + image_tokens]`, still addresses
+exactly the generated-image rows; `text_length` is the positive context length.
+The extra trailing rows are never captured, and forecast projection uses only
+predicted image rows.
+
+`qualified_patches` admits the installation only when the `krea2_nag_v1`
+transformer option holds a `Krea2NAG` instance from a module named
+`*krea2_nag` with `API_VERSION == 1`, its `NAGSettings` are not an identity,
+its stage is `planner` or `highres`, and `patches["post_input"]` is exactly its
+own `_PostInput`. `matches` re-checks owner, settings object and patch identity
+for every model call; `call_contract` also requires the owner's bound model to
+be the session model. Because the override is armed inside the model forward
+after these checks, it never appears in the options Spectrum validates, and a
+static Sol-Krea2 override remains the qualified attention owner. Explicit core PyTorch/Comfy Kitchen INT8 and KJ Sage dispatchers are admitted only through the NAG provider's identity check, and their identity is pinned by `matches`.
+
+Production ModeExplorer is admitted only through the mutual composition contract: its output hook reads the actual generated-image slice after NAG, and auxiliary evaluations run the same guided operator with separate NAG and Sol counters and no Spectrum session. This prevents auxiliary evaluations from being counted as main denoiser witnesses. ReDiverse-FT retains its scheduled native linear hooks. Active ReDiverse-TF steering, research captures, projection guidance and Diff-Aid remain excluded.
+
+NAG has two operator regimes per pass: guided and unguided. With a full sigma
+window the regime is constant and needs no per-call query. With a partial
+window the adapter evaluates the NAG regime of the current call (one host read
+of the evaluation sigma) before selecting a forecast or an SA-PECE skip. A
+change discards that stream's history, records `anchor_regime_start` so SA
+dense output cannot extrapolate across it, and forces actual evaluations for
+the step; a change after a sibling CFG branch was already skipped raises. NAG
+regime handling is independent of the Diff-Aid gain.
+
+With Sol-Krea2, the adapter first determines whether the evaluation is guided
+(the NAG regime of its sigma) and passes that to `phase` and
+`realized_route`, for predictor and corrector evaluations, feature forecasts
+and solver-owned SA-PECE skips. Unguided evaluations use the single-context
+rule unchanged. For a guided evaluation `phase` evaluates Sol's token
+threshold for both contexts (positive text length or the snapshot's negative
+text length, plus image tokens) and predicts `sol`, `mixed:positive`,
+`mixed:negative` or `dense`. NAG's attention override reads Sol's runtime
+sparse-call counter around each context call and accumulates it per context
+(CPU integers, no synchronization). `realized_route` requires each context's
+delta to be `0` or `E` (the blocks after Sol's dense leading layers), the two
+deltas to sum to Sol's aggregate delta, and every context call to be
+witnessed; otherwise the route is `partial`. A partial predictor evaluation is
+not observed into history, clears its stream and sets `anchor_regime_start`
+to the next step; a partial correction also moves `anchor_regime_start` past
+its step, so neither can serve as an SA dense-output anchor.
+
+NAG execution is witnessed rather than inferred: the native call path reads
+the installation's `stats.active_forwards` before and after the model call.
+A guided evaluation that did not increment it (a wrapper bypassed the input
+patch), or an unguided one that did, disables forecasting for the pass.
